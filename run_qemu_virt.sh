@@ -153,7 +153,7 @@ if [[ -z $CFG_NAME ]]; then
     if grep -qs '^# CONFIG_PKG_NATIVE_SHELL is not set$' "$out/l4re_virt/.kconfig"; then CFG_NAME=minimal; fi
 fi
 IMAGE="$out/artifacts/virt/$CFG_NAME/bootstrap.elf"
-if [[ ! -f $IMAGE ]]; then IMAGE="$out/l4re_virt/images/bootstrap_${CFG_NAME}.elf"; fi
+if [[ ! -f $IMAGE ]]; then echo "Warning: published image missing, using intermediate ELF" >&2; IMAGE="$out/l4re_virt/images/bootstrap_${CFG_NAME}.elf"; fi
 if [[ ! -s $IMAGE ]]; then
     echo "请先运行 ENTRY=$CFG_NAME ./build.sh --board virt all" >&2
     exit 1

@@ -1,1 +1,1 @@
-requires: stdlibs compiler-rt libstdc++ l4re l4re_c l4util libpthread task_io
+requires: turingos-interfaces stdlibs compiler-rt libstdc++ l4re l4re_c l4util libpthread task_io

@@ -6,7 +6,10 @@ TuringOS 使用 L4Re 的 `modules.list` 机制管理启动项。virt 的开发�
 
 | 文件 | 作用 |
 |------|------|
-| `conf/modules.list` | 声明所有启动项和各项所需的模块 |
+| `conf/products.json` | 产品名称、适用板型、场景和构建根包 |
+| `conf/modules.list` | 产品的模块顺序和引导参数 |
+| `conf/profiles/rt/` | 实时测试的 Ned 拓扑和专用设备表 |
+| `conf/examples/modules.list` | 需额外资源的上游示例，独立供 l4mk 使用 |
 | `conf/*.cfg` | Ned/Lua 启动脚本，描述进程拓扑和 capability 分配 |
 | `conf/boards/*.conf` | 板型、内核模板、L4Re 平台和 shell 入口 |
 | `pkg/turingos-interfaces/include/` | 独立导出的用户态 IPC 协议头 |
@@ -16,7 +19,10 @@ TuringOS 使用 L4Re 的 `modules.list` 机制管理启动项。virt 的开发�
 | 入口 | 用途 |
 |------|------|
 | `native-shell` | QEMU virt 开发系统 |
-| `bbb-native-shell` | AM335x GPIO、I²C 和 RTC |
+| `bbb-native-shell` | BBB 串口系统，shell 仅获得认证和 RTC 服务 |
+| `rt-check` | virt 锁超时、池耗尽和周期唤醒检查 |
+| `rt-loop` | virt 控制进程、定时输入进程和后台负载 |
+| `bbb-rt-gpio` | [专用实验台的 IRQ 闭环](rt-validation.md)，会改变 GPIO1 引脚方向 |
 | `imx6ul-native-shell` | i.MX6UL 无盘开发系统 |
 | `rpi4-native-shell` | Raspberry Pi 4 串口系统 |
 | `minimal` | 关闭可选产品包后的最小 Ned 系统 |
@@ -58,9 +64,10 @@ module[arch=arm64] binary           # 仅特定架构
 ## 添加新程序的流程
 
 1. 在 `pkg/` 中声明包及其 `Control` 依赖。跨服务的协议头由 `turingos-interfaces` 导出。
-2. 在 `conf/modules.list` 的入口内添加 `module <二进制名>`，并将提供该二进制的包名加入该入口的 `# build-packages`。L4Re 自动补齐传递依赖。
+2. 在 `conf/modules.list` 的入口内添加 `module <二进制名>`，并将提供该二进制的包路径加入 `conf/products.json` 里对应的 `packages` 数组。L4Re 自动补齐传递依赖。
 3. 如需在开机时启动服务，在对应 `.cfg` 中分配 capability 并启动。
-4. 使用 `ENTRY=<入口> ./build.sh --board <板型> all` 构建。SMP 冒烟脚本默认使用临时空目录构建专用入口；已有镜像可用 `--image <路径>` 显式测试。
+4. 使用 `python3 tools/products.py` 检查板型、根包、模块重复和脚本中的字面量 ROM 引用。可选 Kconfig 包只添加到 dev 构建。自己拼接的 Lua 路径和运行时请求仍需启动验证。
+5. 使用 `ENTRY=<入口> ./build.sh --board <板型> all` 构建。SMP 冒烟脚本默认使用临时空目录构建专用入口；已有镜像可用 `--image <路径>` 显式测试。
 
 ## Ned 启动脚本示例
 

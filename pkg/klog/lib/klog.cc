@@ -1,5 +1,5 @@
 #include <l4/klog/klog.h>
-#include <l4/klog/klog_ipc.h>
+#include <l4/turingos/klog_ipc.h>
 #include <l4/re/env>
 #include <cstdio>
 #include <cstring>

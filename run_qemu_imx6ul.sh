@@ -46,7 +46,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 IMAGE="$out/artifacts/imx6ul/$CFG_NAME/bootstrap.elf"
-if [[ ! -f $IMAGE ]]; then IMAGE="$out/l4re_imx6ul/images/bootstrap_${CFG_NAME}.elf"; fi
+if [[ ! -f $IMAGE ]]; then echo "Warning: published image missing, using intermediate ELF" >&2; IMAGE="$out/l4re_imx6ul/images/bootstrap_${CFG_NAME}.elf"; fi
 
 if [ ! -f "$IMAGE" ]; then
     echo "错误: 找不到镜像: $IMAGE"

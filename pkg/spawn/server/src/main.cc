@@ -15,6 +15,7 @@
 #include <l4/re/util/object_registry>
 #include <l4/sys/cxx/ipc_epiface>
 #include <l4/re/l4aux.h>
+#include <l4/re/mem_alloc>
 
 #include <l4/re/util/reply_cap_hooks>
 #include "spawnd.h"
@@ -42,6 +43,14 @@ int main(int argc, char const *const *argv)
     }
 
     printf("[spawnd] starting\n");
+
+    // The model passes our allocator to descendants. Reject accidental
+    // startup with Moe's unconstrained root allocator before exposing the gate.
+    L4Re::Mem_alloc::Stats stats{};
+    if (L4Re::Env::env()->mem_alloc()->info(stats) || stats.quota == ~l4_size_t(0)) {
+        puts("[spawnd] finite allocator quota required");
+        return 1;
+    }
 
     auto svr_cap = server.registry()->register_obj(&spawnd_obj, "svr");
     if (!svr_cap.is_valid()) {

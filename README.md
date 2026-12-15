@@ -12,8 +12,10 @@ turingos/
 ├── kernel/          # Fiasco 微内核源码 (Git 子模块)
 ├── l4re/            # L4Re 运行时环境 (Git 子模块)
 ├── l4mk/            # L4Re 构建工具
-├── pkg/             # 驱动、服务与应用（扁平结构，约 50+ 个包）
+├── pkg/             # 驱动、服务、运行库与应用
 │   ├── native_shell/      #   交互式 Shell
+│   ├── runtime/           #   task_io 和 ext4_client 客户端库
+│   ├── turingos-interfaces/ # 公共 IPC 协议与设备表
 │   ├── spawn/             #   spawnd 进程加载服务
 │   ├── filesystem/ext4/   #   ext4 文件系统服务
 │   ├── virtio-*/          #   VirtIO 块 / 网络 / 串口驱动
@@ -21,11 +23,12 @@ turingos/
 │   ├── devkit/            #   应用模板、构建和开发盘工具
 │   ├── benchmark/         #   cyclictest / ipcbench / smp-spawn-bench
 │   └── ...                #   传感器、CAN、WebAssembly(wamr) 等
-├── conf/            # 板级配置 boards/、启动清单 modules.list、Ned 和设备配置
+├── conf/            # boards/、products.json、modules.list、Ned 和设备配置
 ├── docs/            # 设计文档与 todo
 ├── tools/           # 测试与 CI 脚本 (ci_smp_smoke.sh 等)
 ├── build.sh         # 构建脚本 (--board rpi4|bbb|virt|imx6ul)
 ├── run_qemu*.sh     # QEMU 启动脚本 (virt / rpi4 / imx6ul)
+├── patches/         # L4Re 和 l4mk 的本地补丁，首次准备板级环境时检查和应用
 ├── Kconfig          # 产品包选项，载入板级 L4Re 配置菜单
 ├── Makefile         # 顶层 Makefile (menuconfig / defconfig)
 └── build/           # 构建产物输出目录
@@ -94,7 +97,11 @@ tools/ci_build_smoke.sh
 
 `allnoconfig` 关闭可选产品包，保留板级启动所需的架构和驱动配置。关闭 `PKG_NATIVE_SHELL` 后默认生成 `minimal`。显式设置 `ENTRY` 可构建指定测试入口及其依赖。发布路径为 `build/artifacts/<板型>/<入口>/bootstrap.elf`；`BUILD_OUT` 可指定独立输出目录。清理某块板使用 `./build.sh --board <板型> cleanall`。
 
+首次准备 L4Re 环境时会检查 `patches/`，在固定的子模块源码上应用尚未合入上游的补丁。这会让 `git status` 显示 `l4re` 和 `l4mk` 有本地改动。若目标文件已有冲突修改，构建会保留文件并报告冲突。仅构建内核无需注册用户态包。
+
 日常开发可复用同一个输出目录。检查单包时执行 `./build.sh --board virt --pkg klog --compile-only`，它只构建 klog 及其依赖。准备启动测试时，执行 `./build.sh --board virt --pkg klog` 会重链受影响的程序并打包。完整构建支持 `JOBS=12 ./build.sh --board virt all`，也可使用 `make -j12 BOARD=virt O=build all`。内核版本时间默认取内核提交时间，发布构建可用 `SOURCE_DATE_EPOCH` 和 `KBUILD_BUILD_VERSION` 指定时间和编号。
+
+重复执行相同的构建命令时，构建器检查源码、工具、环境和输出目录记录，未变化时直接复用结果。`TURINGOS_FAST_BUILD=0` 可强制走完整 Make 依赖检查。独立实时验证入口为 `virt/rt-check`、`virt/rt-loop` 和实验台专用的 `bbb/bbb-rt-gpio`。使用 GPIO 镜像前请先读[实时验证与构建说明](docs/rt-validation.md)。
 
 为 BeagleBone Black 构建时加 `--board bbb`：
 
@@ -196,4 +203,4 @@ app run calc
 
 ## 启动项配置
 
-各板的默认入口在 `conf/boards/` 中。构建器读取主仓库的 `conf/modules.list`，按对应 Ned 脚本启动服务。详见 [docs/boot-entry-config.md](docs/boot-entry-config.md)。
+各板的默认入口在 `conf/boards/` 中。`conf/products.json` 管理板型和构建根包，`conf/modules.list` 决定打包内容，Ned 脚本启动服务。详见 [docs/boot-entry-config.md](docs/boot-entry-config.md)。

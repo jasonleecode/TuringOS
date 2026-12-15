@@ -5,8 +5,9 @@ import os, sys
 import pexpect
 
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IMAGE = os.path.join(PROJ, "build/l4re_virt/images/bootstrap_native-shell.elf")
-DISK = os.path.join(PROJ, "build/virt_disk.img")
+from artifacts import OUT, image
+IMAGE = image()
+DISK = str(OUT / "virt_disk.img")
 disk = (f"-drive if=none,id=vdisk,file={DISK},format=raw "
         "-device virtio-blk-device,drive=vdisk,bus=virtio-mmio-bus.1")
 cmd = (f"qemu-system-arm -M virt -cpu cortex-a15 -m 48M -smp 2 -kernel {IMAGE} "

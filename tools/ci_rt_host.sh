@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+for test in pkg/netd/tests/tx_ring_test.cc pkg/benchmark/tests/latency_stats_test.cc; do
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -O2 "$test" -o "$temp/test"
+    "$temp/test"
+done
+python3 tools/products.py
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tools python3 - <<'PY'
+from check_gpio import COUNT, DEADLINE_NS, PERIOD_NS, verify
+
+edges = []
+for i in range(COUNT):
+    t = i * PERIOD_NS
+    edges.extend([(str(t), "in", "1"), (str(t + DEADLINE_NS - 1), "out", str(1 - i % 2))])
+assert verify(iter(edges), 1)["samples"] == COUNT
+for data, margin in [(edges, 2), (edges[:-1], 0), (edges[1:], 0),
+                     (edges + edges[:1], 0), ([edges[0]] + edges, 0)]:
+    try:
+        verify(iter(data), margin)
+    except ValueError:
+        continue
+    raise AssertionError("accepted an invalid trace")
+print("PASS TX ring, latency histogram and synthetic GPIO trace checks")
+PY

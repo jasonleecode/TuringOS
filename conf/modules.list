@@ -63,11 +63,8 @@ default-entry native-shell
 # Entry: imx6ul-native-shell - i.MX6UL 原生 Shell
 # ------------------------------------------------------------
 entry imx6ul-native-shell
-# board imx6ul
-# build-packages authd native_shell
 
 kernel fiasco -serial_esc
-module sigma0
 roottask moe rom/imx6ul-native-shell.cfg
 module l4re
 module ned
@@ -77,13 +74,11 @@ module native_shell
 module libreadline.so
 
 entry hello
-# build-packages hello
 roottask moe --init=rom/hello
 module l4re
 module hello
 
 entry hello-cfg
-# build-packages hello
 kernel fiasco -serial_esc
 roottask moe rom/hello.cfg
 module l4re
@@ -92,7 +87,6 @@ module hello.cfg
 module hello
 
 entry hello-2
-# build-packages hello
 kernel fiasco -serial_esc
 roottask moe rom/hello-2.cfg
 module l4re
@@ -100,128 +94,8 @@ module ned
 module hello-2.cfg
 module hello
 
-entry hello-shared
-# build-packages hello
-roottask moe --init=rom/ex_hello_shared
-module l4re
-module ex_hello_shared
-
-entry[arch=x86|amd64] framebuffer-example
-roottask moe rom/x86-fb.cfg
-module x86-fb.cfg
-module l4re
-module ned
-module io
-module io/x86-legacy.devs
-module x86-fb.io
-module fb-drv
-module mag
-module ex_fb_spectrum_cc
-
-entry[arch=x86|amd64|arm|arm64] L4Linux-basic
-roottask moe rom/l4lx.cfg
-module l4lx.cfg
-module l4re
-module ned
-module[arch=arm64] arch/l4/boot/dts/simple.dtb
-module[uncompress] vmlinuz
-module[perl] "ramdisk-$ENV{ARCH}.rd"
-
-entry[arch=x86|amd64] L4Linux-mag
-moe l4lx-gfx.cfg
-module l4re
-module ned
-module io
-module fb-drv
-module mag
-module io/x86-legacy.devs
-module l4lx-x86.io
-module[uncompress] vmlinuz
-module[perl] "ramdisk-$ENV{ARCH}.rd"
-
-entry[arch=arm|arm64|amd64|riscv] VM-basic
-moe vm-basic.cfg
-module l4re
-module ned
-module uvmm
-module[arch=arm,fname=virt.dtb]                   dtb/virt-arm_virt-32.dtb
-module[arch=arm64,fname=virt.dtb]                 dtb/virt-arm_virt-64.dtb
-module[arch=amd64,fname=virt.dtb]                 dtb/virt-pc.dtb
-module[arch=riscv,bits=32,fname=virt.dtb]         dtb/virt-riscv32.dtb
-module[arch=riscv,bits=64,fname=virt.dtb]         dtb/virt-riscv64.dtb
-module[arch=arm,fname=linux]                      https://l4re.org/download/Linux-kernel/arm32/zImage-6.19.8
-module[arch=arm64,fname=linux]                    https://l4re.org/download/Linux-kernel/arm64/Image-6.19.8
-module[arch=amd64,fname=linux]                    https://l4re.org/download/Linux-kernel/x86-64/bzImage-6.19.8
-module[arch=riscv,bits=64,fname=linux]            https://l4re.org/download/Linux-kernel/riscv64/Image-6.11.4.gz
-module[arch=arm,fname=ramdisk.cpio.gz]            https://l4re.org/download/ramdisks/ramdisk-armv7.cpio.gz
-module[arch=arm64,fname=ramdisk.cpio.gz]          https://l4re.org/download/ramdisks/ramdisk-armv8-64.cpio.gz
-module[arch=amd64,fname=ramdisk.cpio.gz]          https://l4re.org/download/ramdisks/ramdisk-amd64.cpio.gz
-module[arch=riscv,bits=64,fname=ramdisk.cpio.gz]  https://l4re.org/download/ramdisks/ramdisk-riscv64.cpio.gz
-
-entry[arch=arm|arm64|amd64|riscv] VM-multi
-moe vm-multi.cfg
-module l4re
-module ned
-module cons
-module uvmm
-module[arch=arm,fname=virt.dtb]                   dtb/virt-arm_virt-32.dtb
-module[arch=arm64,fname=virt.dtb]                 dtb/virt-arm_virt-64.dtb
-module[arch=amd64,fname=virt.dtb]                 dtb/virt-pc.dtb
-module[arch=riscv,bits=32,fname=virt.dtb]         dtb/virt-riscv32.dtb
-module[arch=riscv,bits=64,fname=virt.dtb]         dtb/virt-riscv64.dtb
-module[arch=arm,fname=linux]                      https://l4re.org/download/Linux-kernel/arm32/zImage-6.19.8
-module[arch=arm64,fname=linux]                    https://l4re.org/download/Linux-kernel/arm64/Image-6.19.8
-module[arch=amd64,fname=linux]                    https://l4re.org/download/Linux-kernel/x86-64/bzImage-6.19.8
-module[arch=riscv,bits=64,fname=linux]            https://l4re.org/download/Linux-kernel/riscv64/Image-6.11.4.gz
-module[arch=arm,fname=ramdisk.cpio.gz]            https://l4re.org/download/ramdisks/ramdisk-armv7.cpio.gz
-module[arch=arm64,fname=ramdisk.cpio.gz]          https://l4re.org/download/ramdisks/ramdisk-armv8-64.cpio.gz
-module[arch=amd64,fname=ramdisk.cpio.gz]          https://l4re.org/download/ramdisks/ramdisk-amd64.cpio.gz
-module[arch=riscv,bits=64,fname=ramdisk.cpio.gz]  https://l4re.org/download/ramdisks/ramdisk-riscv64.cpio.gz
-
-entry[arch=arm|arm64|amd64|riscv] VM-multi-p2p
-moe vm-multi-p2p.cfg
-module l4re
-module ned
-module cons
-module l4vio_net_p2p
-module uvmm
-module[arch=arm,fname=virt.dtb]                   dtb/virt-arm_virt-32.dtb
-module[arch=arm64,fname=virt.dtb]                 dtb/virt-arm_virt-64.dtb
-module[arch=amd64,fname=virt.dtb]                 dtb/virt-pc.dtb
-module[arch=riscv,bits=32,fname=virt.dtb]         dtb/virt-riscv32.dtb
-module[arch=riscv,bits=64,fname=virt.dtb]         dtb/virt-riscv64.dtb
-module[arch=arm,fname=linux]                      https://l4re.org/download/Linux-kernel/arm32/zImage-6.19.8
-module[arch=arm64,fname=linux]                    https://l4re.org/download/Linux-kernel/arm64/Image-6.19.8
-module[arch=amd64,fname=linux]                    https://l4re.org/download/Linux-kernel/x86-64/bzImage-6.19.8
-module[arch=riscv,bits=64,fname=linux]            https://l4re.org/download/Linux-kernel/riscv64/Image-6.11.4.gz
-module[arch=arm,fname=ramdisk.cpio.gz]            https://l4re.org/download/ramdisks/ramdisk-armv7.cpio.gz
-module[arch=arm64,fname=ramdisk.cpio.gz]          https://l4re.org/download/ramdisks/ramdisk-armv8-64.cpio.gz
-module[arch=amd64,fname=ramdisk.cpio.gz]          https://l4re.org/download/ramdisks/ramdisk-amd64.cpio.gz
-module[arch=riscv,bits=64,fname=ramdisk.cpio.gz]  https://l4re.org/download/ramdisks/ramdisk-riscv64.cpio.gz
-
-entry[arch=arm|arm64|amd64] VM-basic-pci
-moe vm-basic-pci.cfg
-module l4re
-module ned
-module cons
-module io
-module[arch=arm|arm64,fname=pci.io] arm-virt64.io
-module[arch=amd64]                  pci.io
-module uvmm
-module[arch=arm,  fname=virt-pci.dtb]     dtb/virt-arm_virt-64_pci.dtb
-module[arch=arm64,fname=virt-pci.dtb]     dtb/virt-arm_virt-64_pci.dtb
-module[arch=amd64,fname=virt-pci.dtb]     dtb/virt-pc.dtb
-module[arch=arm,fname=linux]              https://l4re.org/download/Linux-kernel/arm32/zImage-6.19.8
-module[arch=arm64,fname=linux]            https://l4re.org/download/Linux-kernel/arm64/Image-6.19.8
-module[arch=amd64,fname=linux]            https://l4re.org/download/Linux-kernel/x86-64/bzImage-6.19.8
-module[arch=arm,fname=ramdisk.cpio.gz]    https://l4re.org/download/ramdisks/ramdisk-armv7.cpio.gz
-module[arch=arm64,fname=ramdisk.cpio.gz]  https://l4re.org/download/ramdisks/ramdisk-armv8-64.cpio.gz
-module[arch=amd64,fname=ramdisk.cpio.gz]  https://l4re.org/download/ramdisks/ramdisk-amd64.cpio.gz
-
 entry ipcbench
-# build-packages benchmark/ipcbench
 kernel fiasco -serial_esc
-module sigma0
 roottask moe rom/ipcbench.cfg
 module l4re
 module ned
@@ -230,13 +104,11 @@ module ipcbench
 
 # TuringOS 自定义入口
 entry fiasco-base-test
-# build-packages hello
 roottask moe --init=rom/hello
 module l4re
 module hello
 
 entry demo
-# build-packages hello l4re-core/lua
 roottask moe rom/demo.cfg
 module l4re
 module[fname=ned] lua
@@ -244,8 +116,6 @@ module demo.cfg
 module hello
 
 entry native-shell
-# board virt
-# build-packages native_shell wamr net-cluster netd authd syslogd spawn devmgr ds18b20 tef6686hn virtio-block-driver filesystem/ext4 io/io rtc fb-drv lvgl/demo lvgl/desktop hello benchmark/cyclictest benchmark/ipcbench benchmark/smp-spawn exectest
 roottask moe rom/native-shell.cfg
 module l4re
 module ned
@@ -291,8 +161,6 @@ module smp-spawn-bench
 module exectest
 
 entry uart-test
-# board virt
-# build-packages uart-test virtio-serial io/io
 roottask moe rom/uart-test.cfg
 module l4re
 module ned
@@ -303,8 +171,6 @@ module virtio-serial
 module uart-test
 
 entry devkit-lvgl
-# board virt
-# build-packages fb-drv devkit/frameworks
 roottask moe rom/devkit-lvgl.cfg
 module l4re
 module ned
@@ -313,8 +179,6 @@ module fb-drv
 module sdk-lvgl
 
 entry fb-test
-# board virt
-# build-packages fb-test
 roottask moe rom/fb-test.cfg
 module l4re
 module ned
@@ -322,8 +186,6 @@ module fb-test.cfg
 module fb-test
 
 entry fb-drv
-# board virt
-# build-packages fb-drv fb-test
 roottask moe rom/fb-drv.cfg
 module l4re
 module ned
@@ -333,7 +195,6 @@ module fb-test
 
 
 entry wamr
-# build-packages wamr
 roottask moe rom/wamr.cfg
 module l4re
 module ned
@@ -341,7 +202,6 @@ module wamr.cfg
 module wamr-example
 
 entry smp-test
-# build-packages smp-test
 roottask moe rom/smp-test.cfg
 module l4re
 module ned
@@ -350,8 +210,6 @@ module smp-test
 
 
 entry lvgl-demo
-# board virt
-# build-packages io/io fb-drv lvgl/demo
 roottask moe rom/lvgl-demo.cfg
 module l4re
 module ned
@@ -362,9 +220,7 @@ module fb-drv
 module lvgl-demo
 
 entry smp-spawn-bench
-# build-packages spawn benchmark/smp-spawn
 kernel fiasco -serial_esc
-module sigma0
 roottask moe rom/smp-spawn-bench.cfg
 module l4re
 module ned
@@ -373,10 +229,7 @@ module spawnd
 module smp-spawn-bench
 
 entry smp-spawn-bench-ci
-# board virt
-# build-packages spawn benchmark/smp-spawn
 kernel fiasco -serial_esc
-module sigma0
 roottask moe rom/smp-spawn-bench-ci.cfg
 module l4re
 module ned
@@ -385,9 +238,7 @@ module spawnd
 module smp-spawn-bench
 
 entry cyclictest
-# build-packages benchmark/cyclictest
 kernel fiasco -serial_esc
-module sigma0
 roottask moe rom/cyclictest.cfg
 module l4re
 module ned
@@ -396,8 +247,6 @@ module cyclictest
 
 
 entry bbb-native-shell
-# board bbb
-# build-packages native_shell io/io rtc authd
 moe bbb-native-shell.cfg
 module l4re
 module ned
@@ -410,8 +259,6 @@ module native_shell
 module libreadline.so
 
 entry rpi4-native-shell
-# board rpi4
-# build-packages native_shell authd
 moe rpi4-native-shell.cfg
 module l4re
 module ned
@@ -421,7 +268,27 @@ module native_shell
 module libreadline.so
 
 entry minimal
-# build-packages l4re-core/ned
 moe minimal.cfg
 module l4re
 module ned
+
+entry rt-check
+moe rt-check.cfg
+module l4re
+module ned
+module rt-check
+module cyclictest
+
+entry rt-loop
+moe rt-loop.cfg
+module l4re
+module ned
+module rt-loop
+
+entry bbb-rt-gpio
+moe bbb-rt-gpio.cfg
+module l4re
+module ned
+module io
+module bbb-rt-gpio.io
+module rt-loop

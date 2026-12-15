@@ -23,7 +23,7 @@ if [[ -z $entry ]]; then
     if grep -qs '^# CONFIG_PKG_NATIVE_SHELL is not set$' "$out/l4re_$BUILD_KEY/.kconfig"; then entry=minimal; fi
 fi
 image="$out/artifacts/$board/$entry/bootstrap.elf"
-if [[ ! -f $image ]]; then image="$out/l4re_$BUILD_KEY/images/bootstrap_${entry}.elf"; fi
+if [[ ! -f $image ]]; then echo "Warning: published image missing, using intermediate ELF" >&2; image="$out/l4re_$BUILD_KEY/images/bootstrap_${entry}.elf"; fi
 [[ -s $image ]] || { echo "请先运行 ENTRY=$entry ./build.sh --board $board all" >&2; exit 1; }
 echo "$BOARD_NAME — $image"
 readelf -h "$image"

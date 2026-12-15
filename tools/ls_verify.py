@@ -11,8 +11,9 @@ import os, re, sys
 import pexpect
 
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IMAGE = os.path.join(PROJ, "build/l4re_virt/images/bootstrap_native-shell.elf")
-DISK = os.path.join(PROJ, "build/virt_disk.img")
+from artifacts import OUT, image
+IMAGE = image()
+DISK = str(OUT / "virt_disk.img")
 
 # GPU mode (LS_VERIFY_GPU=1): add the ramfb framebuffer + fw_cfg resolution so
 # bootstrap registers the "vesa" cap, fb-drv starts, and /dev/fb0 appears.

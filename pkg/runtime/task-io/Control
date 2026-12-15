@@ -1,0 +1,2 @@
+provides: task_io
+requires: stdlibs libstdc++ l4re-util l4util turingos-interfaces

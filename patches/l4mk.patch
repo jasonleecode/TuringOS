@@ -1,0 +1,46 @@
+diff --git a/Makefile b/Makefile
+index c76792d..d5d3fc3 100644
+--- a/Makefile
++++ b/Makefile
+@@ -733,8 +733,12 @@ shellcodeentry:
+ 	  $(L4DIR)/tool/bin/shell-entry $$ml "$$e"
+ 
+ IMAGE_NR_FILE=$(OBJ_BASE)/.image_nr
++ifdef SOURCE_DATE_EPOCH
++increment_image_nr = 1
++else
+ increment_image_nr = $(shell nr=$$(($$(cat $(IMAGE_NR_FILE) 2>/dev/null) + 1)); \
+                              echo $${nr}; echo $${nr} >$(IMAGE_NR_FILE))
++endif
+ 
+ define link_unless_same
+   $(if $(filter $(abspath $1),$(abspath $2)),true,ln -snf $(notdir $1) $2)
+diff --git a/tool/lib/L4/Image.pm b/tool/lib/L4/Image.pm
+index 80fc5ea..8d808e2 100644
+--- a/tool/lib/L4/Image.pm
++++ b/tool/lib/L4/Image.pm
+@@ -263,7 +263,9 @@ sub update_module
+       else
+         {
+           my ($tfh, $tfilename) = tempfile(UNLINK => 1);
+-          system("$prog_objcopy -S $m_file $tfilename 2> /dev/null");
++          # The debuglink CRC depends on DWARF paths outside the boot image.
++          my $strip = defined $ENV{SOURCE_DATE_EPOCH} ? "-R .gnu_debuglink" : "";
++          system("$prog_objcopy -S $strip $m_file $tfilename 2> /dev/null");
+           if ($? == 0)
+             {
+               $d->{size_stripped} = -s "$tfilename";
+@@ -686,6 +688,13 @@ sub creation_info
+ {
+   my $tag = shift;
+ 
++  if (defined $ENV{SOURCE_DATE_EPOCH})
++    {
++      die "Invalid SOURCE_DATE_EPOCH" unless $ENV{SOURCE_DATE_EPOCH} =~ /^\d+$/;
++      return ("l4i:$tag-date" => strftime("%Y-%m-%d %T UTC+0000",
++                                          gmtime($ENV{SOURCE_DATE_EPOCH})));
++    }
++
+   my %a;
+   $a{"l4i:$tag-date"} = strftime("%Y-%m-%d %T %Z%z", localtime());
+   my $hostname = `hostname`;

@@ -95,7 +95,7 @@ test
 |------|------|
 | `pkg/filesystem/ext4/include/ext4_file_proto.h` | `Ext4_file_ops` IPC 协议（0x5800）：`get_ds`、`close` |
 | `pkg/filesystem/ext4/server/src/ext4_file_svr.h/.cc` | 服务端：DS 分配、预填、`op_close` 回写 |
-| `pkg/filesystem/ext4/client/src/ext4_vfs.h/.cc` | 客户端：`Ext4_file_vfs`（Be_file_pos）+ `File_factory` 注册 |
+| `pkg/runtime/ext4-client/src/ext4_vfs.h/.cc` | 客户端：`Ext4_file_vfs`（Be_file_pos）+ `File_factory` 注册 |
 | `pkg/native_shell/server/src/main.cc` | `>` 输出重定向逻辑 |
 | `run_qemu_virt.sh` | 新建磁盘时自动 `mkfs.ext4 -b 4096 -O ^has_journal`（绕过 lwext4 mkfs bug） |
 

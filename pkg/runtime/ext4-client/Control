@@ -1,0 +1,2 @@
+provides: ext4_client
+requires: stdlibs libstdc++ l4re-util turingos-interfaces

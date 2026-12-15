@@ -10,8 +10,9 @@ import os, sys, socket, time
 import pexpect
 
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IMAGE = os.path.join(PROJ, "build/l4re_virt/images/bootstrap_native-shell.elf")
-DISK = os.path.join(PROJ, "build/virt_disk.img")
+from artifacts import OUT, image
+IMAGE = image()
+DISK = str(OUT / "virt_disk.img")
 
 net = ("-netdev user,id=net0,hostfwd=tcp::5555-:5000,hostfwd=udp::5556-:5001 "
        "-device virtio-net-device,netdev=net0,bus=virtio-mmio-bus.0")

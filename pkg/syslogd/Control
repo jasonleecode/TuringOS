@@ -1,2 +1,2 @@
 provides: syslogd
-requires: stdlibs libstdc++ ext4_client
+requires: turingos-interfaces l4util l4re-util stdlibs libstdc++ ext4_client

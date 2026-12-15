@@ -1,0 +1,207 @@
+{
+  "imx6ul-native-shell": {
+    "profile": "dev",
+    "board": "imx6ul",
+    "packages": [
+      "authd",
+      "native_shell"
+    ]
+  },
+  "hello": {
+    "profile": "bench",
+    "board": "*",
+    "packages": [
+      "hello"
+    ]
+  },
+  "hello-cfg": {
+    "profile": "bench",
+    "board": "*",
+    "packages": [
+      "hello"
+    ]
+  },
+  "hello-2": {
+    "profile": "bench",
+    "board": "*",
+    "packages": [
+      "hello"
+    ]
+  },
+  "ipcbench": {
+    "profile": "bench",
+    "board": "*",
+    "packages": [
+      "benchmark/ipcbench"
+    ]
+  },
+  "fiasco-base-test": {
+    "profile": "bench",
+    "board": "*",
+    "packages": [
+      "hello"
+    ]
+  },
+  "demo": {
+    "profile": "bench",
+    "board": "*",
+    "packages": [
+      "hello",
+      "l4re-core/lua"
+    ]
+  },
+  "native-shell": {
+    "profile": "dev",
+    "board": "virt",
+    "packages": [
+      "native_shell",
+      "wamr",
+      "net-cluster",
+      "netd",
+      "authd",
+      "syslogd",
+      "spawn",
+      "devmgr",
+      "ds18b20",
+      "tef6686hn",
+      "virtio-block-driver",
+      "filesystem/ext4",
+      "io/io",
+      "rtc",
+      "fb-drv",
+      "lvgl/demo",
+      "lvgl/desktop",
+      "hello",
+      "benchmark/cyclictest",
+      "benchmark/ipcbench",
+      "benchmark/smp-spawn",
+      "exectest"
+    ]
+  },
+  "uart-test": {
+    "profile": "bench",
+    "board": "virt",
+    "packages": [
+      "uart-test",
+      "virtio-serial",
+      "io/io"
+    ]
+  },
+  "devkit-lvgl": {
+    "profile": "bench",
+    "board": "virt",
+    "packages": [
+      "fb-drv",
+      "devkit/frameworks"
+    ]
+  },
+  "fb-test": {
+    "profile": "bench",
+    "board": "virt",
+    "packages": [
+      "fb-test"
+    ]
+  },
+  "fb-drv": {
+    "profile": "bench",
+    "board": "virt",
+    "packages": [
+      "fb-drv",
+      "fb-test"
+    ]
+  },
+  "wamr": {
+    "profile": "bench",
+    "board": "*",
+    "packages": [
+      "wamr"
+    ]
+  },
+  "smp-test": {
+    "profile": "bench",
+    "board": "*",
+    "packages": [
+      "smp-test"
+    ]
+  },
+  "lvgl-demo": {
+    "profile": "bench",
+    "board": "virt",
+    "packages": [
+      "io/io",
+      "fb-drv",
+      "lvgl/demo"
+    ]
+  },
+  "smp-spawn-bench": {
+    "profile": "bench",
+    "board": "*",
+    "packages": [
+      "spawn",
+      "benchmark/smp-spawn"
+    ]
+  },
+  "smp-spawn-bench-ci": {
+    "profile": "bench",
+    "board": "virt",
+    "packages": [
+      "spawn",
+      "benchmark/smp-spawn"
+    ]
+  },
+  "cyclictest": {
+    "profile": "bench",
+    "board": "*",
+    "packages": [
+      "benchmark/cyclictest"
+    ]
+  },
+  "bbb-native-shell": {
+    "profile": "dev",
+    "board": "bbb",
+    "packages": [
+      "native_shell",
+      "io/io",
+      "rtc",
+      "authd"
+    ]
+  },
+  "rpi4-native-shell": {
+    "profile": "dev",
+    "board": "rpi4",
+    "packages": [
+      "native_shell",
+      "authd"
+    ]
+  },
+  "minimal": {
+    "profile": "minimal",
+    "board": "*",
+    "packages": [
+      "l4re-core/ned"
+    ]
+  },
+  "rt-check": {
+    "profile": "bench",
+    "board": "virt",
+    "packages": [
+      "benchmark/rt-check",
+      "benchmark/cyclictest"
+    ]
+  },
+  "rt-loop": {
+    "profile": "rt",
+    "board": "virt",
+    "packages": [
+      "benchmark/rt-loop"
+    ]
+  },
+  "bbb-rt-gpio": {
+    "profile": "rt",
+    "board": "bbb",
+    "packages": [
+      "benchmark/rt-loop",
+      "io/io"
+    ]
+  }
+}

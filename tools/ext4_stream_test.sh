@@ -36,7 +36,7 @@ set -u
 export PATH="/usr/sbin:/sbin:$PATH"   # debugfs / mkfs.ext4 live here
 
 PROJ_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-IMAGE="$PROJ_ROOT/build/l4re_virt/images/bootstrap_native-shell.elf"
+IMAGE="${BUILD_OUT:-$PROJ_ROOT/build}/artifacts/virt/native-shell/bootstrap.elf"
 SOURCE_DISK=""
 SIZE_MB=6
 TIMEOUT=0          # 0 => auto from size

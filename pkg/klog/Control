@@ -1,2 +1,2 @@
 provides: libklog
-requires: stdlibs libstdc++ l4re
+requires: turingos-interfaces stdlibs libstdc++ l4re

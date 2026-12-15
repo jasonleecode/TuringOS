@@ -15,3 +15,6 @@
 /l4mk/mk/aliases.d/0*
 /l4mk/mk/aliases.d/1*
 /l4mk/Makeconf.local
+
+# Host verification tools
+__pycache__/

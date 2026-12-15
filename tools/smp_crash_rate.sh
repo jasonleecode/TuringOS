@@ -43,9 +43,9 @@
 set -u
 
 PROJ_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-IMG_DIR="$PROJ_ROOT/build/l4re_virt/images"
-SPAWN_IMAGE="$IMG_DIR/bootstrap_smp-spawn-bench-ci.elf"
-LOGIN_IMAGE="$IMG_DIR/bootstrap_native-shell.elf"
+IMG_DIR="${BUILD_OUT:-$PROJ_ROOT/build}/artifacts/virt"
+SPAWN_IMAGE="$IMG_DIR/smp-spawn-bench-ci/bootstrap.elf"
+LOGIN_IMAGE="$IMG_DIR/native-shell/bootstrap.elf"
 
 ITERS=50
 TIMEOUT=0                 # 0 => 按 workload 自动

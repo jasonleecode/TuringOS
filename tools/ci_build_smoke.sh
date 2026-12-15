@@ -5,13 +5,21 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 export BUILD_OUT
 BUILD_OUT=$(mktemp -d "${TMPDIR:-/tmp}/turingos-build.XXXXXX")
 trap 'rm -rf "$BUILD_OUT"' EXIT
-unset ENTRY
+unset ENTRY TURINGOS_FAST_BUILD
 build="$root/build.sh"
+python3 "$root/tools/products.py"
+# Exercise the dependency graph from an empty sysroot, without shell headers.
+BUILD_OUT="$BUILD_OUT/single" "$build" --board virt --pkg procfs --compile-only
+test -n "$(find "$BUILD_OUT/single/l4re_virt/lib" -name libprocfs.a -print -quit)"
+BUILD_OUT="$BUILD_OUT/single" "$build" --board virt --pkg cyclictest --compile-only
+test -z "$(find "$BUILD_OUT/single/l4re_virt/bin" \( -name spawnd -o -name ext4fs \) -print -quit)"
 SECONDS=0
 "$build" --board virt all
 echo "virt cold build: ${SECONDS}s"
 virt="$BUILD_OUT/l4re_virt"
-cmp "$virt/images/bootstrap_native-shell.elf" "$BUILD_OUT/artifacts/virt/native-shell/bootstrap.elf"
+published="$BUILD_OUT/artifacts/virt/native-shell/bootstrap.elf"
+cmp "$virt/images/bootstrap_native-shell.elf" "$published"
+cp "$published" "$BUILD_OUT/original.elf"
 
 # Only change the archive timestamp in this test's private object tree.
 demo=$(find "$virt/pkg/lvgl/demo" -name lvgl-demo -type f -print -quit)
@@ -23,7 +31,8 @@ checkpoint="$BUILD_OUT/no-change-start"
 touch "$checkpoint"
 SECONDS=0
 "$build" --board virt all | tee "$BUILD_OUT/no-change.log"
-if grep -E ' (Compiling|Linking) ' "$BUILD_OUT/no-change.log"; then
+grep -q 'Unchanged virt/native-shell' "$BUILD_OUT/no-change.log"
+if grep -E ' (Compiling|Linking) |Merging images:' "$BUILD_OUT/no-change.log"; then
     echo "An unchanged build compiled or linked a target" >&2
     exit 1
 fi
@@ -31,6 +40,16 @@ test ! "$kernel" -nt "$checkpoint"
 test ! "$demo" -nt "$checkpoint"
 echo "virt no-change build: ${SECONDS}s"
 
+cmp "$BUILD_OUT/original.elf" "$published"
+# Removing a published artifact must miss the shortcut and re-run packing.
+mv "$published" "$BUILD_OUT/missing.elf"
+"$build" --board virt all
+cmp "$BUILD_OUT/original.elf" "$published"
+
+touch "$archive"
+"$build" --board virt all
+test "$demo" -nt "$archive"
+cmp "$BUILD_OUT/original.elf" "$published"
 touch "$archive"
 SECONDS=0
 ENTRY=lvgl-demo "$build" --board virt --pkg klog

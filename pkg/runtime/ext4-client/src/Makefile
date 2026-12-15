@@ -1,4 +1,4 @@
-PKGDIR		?= ../../..
+PKGDIR		?= ..
 L4DIR		?= $(PKGDIR)/../../..
 
 TARGET		= libext4_client.a libext4_client.so

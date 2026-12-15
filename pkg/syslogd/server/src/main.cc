@@ -20,7 +20,7 @@
 #include <l4/re/util/object_registry>
 #include <l4/sys/cxx/ipc_epiface>
 
-#include <l4/klog/klog_ipc.h>
+#include <l4/turingos/klog_ipc.h>
 
 static const char     LOG_PATH[]     = "/ext4/syslog.txt";
 static const unsigned REOPEN_BYTES   = 3000;

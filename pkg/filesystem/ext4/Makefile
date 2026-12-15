@@ -1,9 +1,8 @@
 PKGDIR ?= ..
 L4DIR  ?= $(PKGDIR)/../..
 
-TARGET = include lib server client
+TARGET = include lib server
 
 include $(L4DIR)/mk/subdir.mk
 
 server: lib
-client: include

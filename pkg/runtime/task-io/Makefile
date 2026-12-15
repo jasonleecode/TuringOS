@@ -1,4 +1,4 @@
-PKGDIR ?= ..
+PKGDIR ?= .
 L4DIR ?= $(PKGDIR)/../../..
 TARGET = libtask_io.a
 PC_FILENAME = task_io

@@ -12,8 +12,8 @@
 #include <l4/sys/kip.h>
 #include <l4/util/util.h>
 #include <l4/turingos/device_supervisor.h>
-#include <spawn_ipc.h>
-#include <device_table.h>
+#include <l4/turingos/spawn_ipc.h>
+#include <l4/turingos/device_table.h>
 
 namespace {
 struct Driver {

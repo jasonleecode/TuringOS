@@ -8,9 +8,10 @@ import subprocess
 import tempfile
 
 import pexpect
+from artifacts import image
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE = Path(os.environ.get("BUILD_OUT", ROOT / "build")) / "artifacts/virt/native-shell/bootstrap.elf"
+IMAGE = image()
 
 
 def prepare(work):
@@ -77,6 +78,16 @@ def boot(work, disk, second=False):
             command("cat /ext4/large.txt | cat >/ext4/copy.txt", r"op_release: freed handle for '/copy.txt'")
             command("ifconfig | cat", r"\| vn0: flags=")
             command("netcat 10.0.2.100 9000 probe", r"netcat: recv 5 bytes: probe")
+            child.sendline("exectest --pipe-bench")
+            child.expect(r"PIPE PASS bytes=65536 Bps=(\d+) max_ns=(\d+) cpu_us=(-?\d+)")
+            rate, worst, cpu = map(int, child.match.groups())
+            print(f"pipe 65536 bytes Bps={rate} max_ns={worst} client_cpu_us={cpu}", flush=True)
+            if (rate < int(os.getenv("PIPE_MIN_BPS", 131072)) or worst <= 0
+                    or worst > int(os.getenv("PIPE_MAX_NS", 100_000_000))
+                    or not 0 <= cpu <= int(os.getenv("PIPE_MAX_CPU_US", 500000))):
+                raise RuntimeError("pipe performance gate failed")
+            child.expect_exact("turingos>")
+            command("exectest --limits", "LIMITS PASS cpu=0 memory=12MiB oversized=denied")
             command("exectest --caps", "netd=0 data=0 ext4=0 tmp=0 authd=0")
             command("app install logger v1 /rom/exectest data", "installed logger v1")
             command("run app run logger --caps /data/log", "netd=0 data=1 ext4=0 tmp=0 authd=0",

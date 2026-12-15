@@ -1,7 +1,7 @@
 // Exercise synchronous process creation alongside checked CPU0-to-CPU1 IPC.
 // smp-spawn-bench [-D seconds] [-s spawners] [-p base_priority]
 #include "../../echo_pair.h"
-#include <spawn_ipc.h>
+#include <l4/turingos/spawn_ipc.h>
 #include <l4/util/util.h>
 #include <algorithm>
 #include <atomic>

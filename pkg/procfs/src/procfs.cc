@@ -25,8 +25,8 @@
 #include <l4/sys/scheduler>
 #include <l4/re/namespace>
 #include <l4/re/util/cap_alloc>
-#include <spawn_ipc.h>
-#include <device_table.h>      /* the shared device model (g_device_table) */
+#include <l4/turingos/spawn_ipc.h>
+#include <l4/turingos/device_table.h>      /* the shared device model (g_device_table) */
 
 #include <string.h>
 #include <stdlib.h>

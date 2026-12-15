@@ -2,13 +2,12 @@ PKGDIR       ?= ..
 L4DIR        ?= $(PKGDIR)/../../..
 
 TARGET        = netd
-SRC_CC        = main.cc
+SRC_CC        = main.cc virtio_net.cc
 
 # lwip + its libc socket backend (the TCP/IP stack runs in-process here);
 # libio-vbus for the NIC MMIO (via vbus, not sigma0); l4re-util for the
 # Registry_server framework.
-REQUIRES_LIBS = lwip libc_be_socket_lwip libio-vbus l4re-util l4util libstdc++
-
+REQUIRES_LIBS = libpthread lwip libc_be_socket_lwip libio-vbus l4re-util l4util libstdc++
 
 include $(L4DIR)/mk/prog.mk
 

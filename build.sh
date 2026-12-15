@@ -67,13 +67,35 @@ else
     : "${CROSS_COMPILE:=aarch64-linux-gnu-}"
 fi
 export CROSS_COMPILE
-init_sources() {
-    if [[ ! -f $KERNEL_DIR/Makefile || ! -f $PROJ_ROOT/l4mk/Makefile ||
-          ! -f $PROJ_ROOT/l4re/Makefile || ! -f $PROJ_ROOT/pkg/filesystem/ext4/contrib/include/ext4.h ||
-          ! -f $PROJ_ROOT/pkg/lvgl/liblvgl/src/lvgl/lvgl.h ]]; then
-        git -C "$PROJ_ROOT" submodule update --init --recursive
+
+ensure_submodule() {
+    if [[ ! -f $PROJ_ROOT/$1/$2 ]]; then
+        git -C "$PROJ_ROOT" submodule update --init --recursive -- "$1"
     fi
 }
+
+init_sources() {
+    ensure_submodule kernel Makefile
+    # Resolve the revision only after the kernel has been initialized.
+    : "${SOURCE_DATE_EPOCH:=$(git -C "$KERNEL_DIR" log -1 --format=%ct 2>/dev/null || echo 0)}"
+    [[ $SOURCE_DATE_EPOCH =~ ^[0-9]+$ && ${KBUILD_BUILD_VERSION:-1} =~ ^[0-9]+$ ]] || error "Invalid kernel build epoch or version"
+    export SOURCE_DATE_EPOCH
+    if [[ $target != kernel ]]; then
+        ensure_submodule l4mk Makefile
+        ensure_submodule l4re Makefile
+    fi
+}
+
+prepare_vendor_sources() {
+    local goal
+    for goal in "$@"; do
+        case "$goal" in
+            pkg/filesystem/ext4) ensure_submodule pkg/filesystem/ext4/contrib include/ext4.h ;;
+            pkg/lvgl/*|pkg/devkit/frameworks) ensure_submodule pkg/lvgl/liblvgl/src/lvgl lvgl.h ;;
+        esac
+    done
+}
+
 build_kernel() (
     info "构建 Fiasco 内核 (模板: $KERNEL_TEMPLATE)..."
     cd "$KERNEL_DIR"
@@ -110,11 +132,6 @@ build_kernel() (
         sed -i 's/^CONFIG_CPU_VIRT=y/# CONFIG_CPU_VIRT is not set/' "$KERNEL_BUILD/globalconfig.out"
         $MAKE -C "$KERNEL_BUILD" olddefconfig CROSS_COMPILE="$CROSS_COMPILE"
     fi
-
-    # A new invocation alone must not invalidate the kernel link.
-    : "${SOURCE_DATE_EPOCH:=$(git -C "$KERNEL_DIR" log -1 --format=%ct 2>/dev/null || echo 0)}"
-    [[ $SOURCE_DATE_EPOCH =~ ^[0-9]+$ && ${KBUILD_BUILD_VERSION:-1} =~ ^[0-9]+$ ]] || error "Invalid kernel build epoch or version"
-    export SOURCE_DATE_EPOCH
 
     # 编译内核
     info "编译内核..."
@@ -217,40 +234,33 @@ select_entry() {
 }
 
 resolve_package() {
-    local name=$1 candidate
-    [[ $name =~ ^[[:alnum:]_+.-]+(/[[:alnum:]_+.-]+)*$ && $name != *..* ]] || error "Invalid package: $name"
-    if [[ -f $PROJ_ROOT/l4mk/pkg/$name/Control ]]; then echo "pkg/$name"; return; fi
-    local matches=()
-    for candidate in "$PROJ_ROOT/l4mk/pkg"/*/"$name"/Control; do
-        [[ -f $candidate ]] || continue
-        candidate=${candidate#"$PROJ_ROOT/l4mk/"}; matches+=("${candidate%/Control}")
-    done
-    [[ ${#matches[@]} == 1 ]] || error "Unknown or ambiguous package: $name (use its path under pkg/)"
-    echo "${matches[0]}"
+    python3 "$PROJ_ROOT/tools/build_packages.py" resolve "$PROJ_ROOT" "$1"
 }
 
 build_product() {
-    local roots extra name t
-    roots=$(awk -v entry="$entry" -v board="$BOARD" '
-      /^entry(\[.*\])? / {active=($2==entry); if(active) found=1}
-      active && /^# board / && $3!=board {invalid=1}
-      active && /^# build-packages / {sub(/^# build-packages /,""); print}
-      END {if (!found || invalid) exit 1}' "$CONF_DIR/modules.list") || error "Boot entry $entry is unavailable on $BOARD"
+    local selection profile extra name t
+    local -a roots
+    selection=$(python3 "$PROJ_ROOT/tools/products.py" "$BOARD" "$entry") || exit 1
+    profile=${selection%% *}
+    read -r -a roots <<< "${selection#* }"
     local goals=(pkg/bootstrap pkg/l4re-core/sigma0 pkg/l4re-core/moe pkg/l4re-core/l4re_itas pkg/l4re-core/ned)
-    for name in $roots; do goals+=("pkg/$name"); done
-    # Package options add roots; L4Re resolves their transitive Control dependencies.
-    for t in $(sed -n 's/^CONFIG_PKG_\([A-Z0-9_]*\)=y$/\1/p' "$L4RE_BUILD/.config.all"); do
-        [[ $t != NATIVE_SHELL ]] || continue
-        name=$(echo "$t" | tr 'A-Z_' 'a-z-')
-        if [[ $name == ada ]]; then goals+=(pkg/ada/libgnat pkg/ada/examples)
-        else goals+=("pkg/$name"); fi
-    done
+    for name in "${roots[@]}"; do goals+=("pkg/$name"); done
+    # Optional development tools must not expand the RT and benchmark closures.
+    if [[ $profile == dev ]]; then
+        for t in $(sed -n 's/^CONFIG_PKG_\([A-Z0-9_]*\)=y$/\1/p' "$L4RE_BUILD/.config.all"); do
+            [[ $t != NATIVE_SHELL ]] || continue
+            name=$(echo "$t" | tr 'A-Z_' 'a-z-')
+            if [[ $name == ada ]]; then goals+=(pkg/ada/libgnat pkg/ada/examples)
+            else goals+=("pkg/$name"); fi
+        done
+    fi
     if [[ -n $pkg ]]; then
         extra=$(resolve_package "$pkg")
         if [[ $force == 1 && -d $L4RE_BUILD/$extra ]]; then
             "$MAKE" -C "$PROJ_ROOT/l4mk/$extra" O="$L4RE_BUILD" L4DIR="$PROJ_ROOT/l4mk" clean
         fi
         if [[ $compile_only == 1 ]]; then
+            prepare_vendor_sources "$extra"
             board_make "${parallel[@]}" "$extra"
             return
         fi
@@ -259,12 +269,8 @@ build_product() {
         consumers=$(python3 "$PROJ_ROOT/tools/build_packages.py" consumers "$L4RE_BUILD" "$extra")
         for name in $consumers; do goals+=("$name"); done
     fi
-    if [[ -z $roots ]]; then
-        # Upstream example entries have no product-specific root list.
-        board_make "${parallel[@]}" all
-    else
-        board_make "${parallel[@]}" "${goals[@]}"
-    fi
+    prepare_vendor_sources "${goals[@]}"
+    board_make "${parallel[@]}" "${goals[@]}"
 }
 
 publish() {
@@ -276,12 +282,20 @@ publish() {
     cp -p "$src" "$temp" && mv -f "$temp" "$dst"
 }
 
+publish_kernel() (
+    local temp
+    temp=$(mktemp -d "$BUILD_OUT/.fiasco.XXXXXX")
+    trap 'rm -rf "$temp"' EXIT
+    "${CROSS_COMPILE}objcopy" -R .gnu_debuglink "$KERNEL_BUILD/fiasco" "$temp/fiasco"
+    publish "$temp/fiasco" "$ARTIFACTS/fiasco"
+)
+
 pack() (
     mkdir -p "$L4RE_BUILD/images"
     local stage
     stage=$(mktemp -d "$L4RE_BUILD/images/.pack.XXXXXX")
     trap 'rm -rf "$stage"' EXIT
-    local search="$KERNEL_BUILD:$CONF_DIR"
+    local search="$KERNEL_BUILD:$CONF_DIR:$CONF_DIR/profiles/rt:$PROJ_ROOT/l4mk/conf/examples"
     if [[ $BOARD == bbb || $BOARD == rpi4 ]]; then
         # Only this named credential file may override the shipped empty store.
         if [[ -f $BUILD_OUT/credentials/$BOARD/board-shadow ]]; then
@@ -292,30 +306,46 @@ pack() (
     board_make BOOTSTRAP_OUTPUT_DIR="$stage" E="$entry" MODULES_LIST="$CONF_DIR/modules.list" \
         MODULE_SEARCH_PATH="$search" elfimage
     [[ -s "$stage/${image##*/}" ]] || error "Image builder produced no ELF for $entry"
-    mv -f "$stage/${image##*/}" "$image"
+    # Keep DWARF links in the development tree only. Their CRC includes local paths.
+    "${CROSS_COMPILE}objcopy" -R .gnu_debuglink "$stage/${image##*/}" "$stage/release.elf"
+    mv -f "$stage/release.elf" "$image"
     ln -s "${image##*/}" "$stage/current"
     mv -f "$stage/current" "$L4RE_BUILD/images/bootstrap.elf"
     collect
 )
 collect() {
     [[ -s $image ]] || error "Build the $BOARD/$entry image first: $image"
-    publish "$KERNEL_BUILD/fiasco" "$ARTIFACTS/fiasco"
+    publish_kernel
     publish "$image" "$ARTIFACTS/$entry/bootstrap.elf"
 }
 case "$target" in
-    cleanall) rm -rf "$L4RE_BUILD" "$KERNEL_BUILD" "$ARTIFACTS" ;;
+    cleanall) rm -rf "$L4RE_BUILD" "$KERNEL_BUILD" "$ARTIFACTS" "$BUILD_OUT/.last-build-$BOARD.json" ;;
     clean)
         if [[ -d $KERNEL_BUILD ]]; then "$MAKE" -C "$KERNEL_BUILD" clean; fi
         if [[ -d $L4RE_BUILD ]]; then board_make clean; rm -rf "$L4RE_BUILD/images"; fi
         rm -rf "$ARTIFACTS" ;;
     menuconfig|defconfig|oldconfig|olddefconfig|syncconfig|savedefconfig|allnoconfig|allyesconfig) configure ;;
-    kernel) init_sources; build_kernel; publish "$KERNEL_BUILD/fiasco" "$ARTIFACTS/fiasco" ;;
+    kernel) init_sources; build_kernel; publish_kernel ;;
     collect) select_entry; collect ;;
     all|l4re|bootstrap|pkg)
         prepare_board
         select_entry
+        state=("$BUILD_OUT" "$BOARD" "$BUILD_KEY")
+        invocation=("$target" "$entry" "$pkg" "$compile_only")
+        cache=(python3 "$PROJ_ROOT/tools/build_cache.py")
+        signature=
+        if [[ $force == 0 && ${TURINGOS_FAST_BUILD:-1} == 1 ]]; then
+            signature=$("${cache[@]}" check "${state[@]}" "${invocation[@]}") || signature=
+            if [[ $signature == hit ]]; then
+                info "Unchanged $BOARD/$entry $target $pkg"
+                exit 0
+            fi
+        fi
         if [[ $target == all || ( $target != l4re && $compile_only == 0 && ! -s $KERNEL_BUILD/fiasco ) ]]; then build_kernel; fi
         build_product
-        if [[ $target != l4re && $compile_only == 0 ]]; then pack; fi ;;
+        if [[ $target != l4re && $compile_only == 0 ]]; then pack; fi
+        if [[ -n $signature ]]; then
+            "${cache[@]}" save "${state[@]}" "$signature" "${invocation[@]}" || :
+        fi ;;
     *) usage >&2; exit 1 ;;
 esac
