@@ -8,15 +8,31 @@ from collections import defaultdict
 from pathlib import Path
 
 
-def prepare_submodules(root):
+def prepare_submodules(root, names=("l4re", "l4mk")):
     # Keep the parent checkout reproducible while these changes are pending
     # upstream. Never reset a submodule or overwrite local edits.
-    for name in ("l4re", "l4mk"):
+    for name in names:
         repo = root / name
         patch = root / "patches" / (name + ".patch")
         git = ["git", "-C", repo]
         if subprocess.run(git + ["apply", "--reverse", "--check", patch],
                           stderr=subprocess.DEVNULL).returncode == 0:
+            continue
+        # Upgrade an already prepared tree without overwriting unrelated edits.
+        # This blob is the exact mutex.c installed by the previous L4Re patch.
+        if name == "l4re" and subprocess.check_output(
+                git + ["hash-object", "libpthread/src/mutex.c"], text=True
+                ).strip() == "5914f9bd7183021e43936ac653d0d6b573747ee3":
+            delta = root / "patches/l4re-pi.patch"
+            subprocess.run(git + ["apply", "--reverse", "--check",
+                                  "--exclude=libpthread/src/mutex.c",
+                                  "--exclude=libpthread/include/pthread.h",
+                                  "--exclude=l4re_vfs/include/impl/ns_fs_impl.h", patch], check=True)
+            subprocess.run(git + ["diff", "--quiet", "HEAD", "--", "libpthread/include/pthread.h",
+                                  "l4re_vfs/include/impl/ns_fs_impl.h"],
+                           check=True)
+            subprocess.run(git + ["apply", delta], check=True)
+            subprocess.run(git + ["apply", "--reverse", "--check", patch], check=True)
             continue
         files = [line[6:] for line in patch.read_text().splitlines() if line.startswith("+++ b/")]
         if subprocess.run(git + ["diff", "--quiet", "HEAD", "--", *files]).returncode:
@@ -99,7 +115,15 @@ def built_consumers(tree, changed):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "register":
+    if sys.argv[1] == "kernel":
+        root = Path(sys.argv[2])
+        fd = os.open(root / "kernel", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            prepare_submodules(root, ("kernel",))
+        finally:
+            os.close(fd)
+    elif sys.argv[1] == "register":
         register_packages(Path(sys.argv[2]))
     elif sys.argv[1] == "resolve":
         print(resolve(Path(sys.argv[2]), sys.argv[3]))

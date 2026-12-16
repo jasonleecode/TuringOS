@@ -1,3 +1,52 @@
+diff --git a/l4re_vfs/include/impl/ns_fs_impl.h b/l4re_vfs/include/impl/ns_fs_impl.h
+index 087ee2545..8d36a6592 100644
+--- a/l4re_vfs/include/impl/ns_fs_impl.h
++++ b/l4re_vfs/include/impl/ns_fs_impl.h
+@@ -29,28 +29,17 @@
+
+ namespace L4Re { namespace Core {
+
+-// Timeout for Meta probes sent to initial caps.  The *send* timeout is 0 so
+-// the call fails fast when the peer is not in a receive-wait.  But if the peer
+-// *is* receiving yet never replies — e.g. sigma0, which accepts the message
+-// and sends no answer — an L4_IPC_TIMEOUT_NEVER *receive* would block the
+-// caller forever.  That is the probabilistic `cd` / Tab-completion hang: it
+-// fires only in the window where an unresponsive cap happens to be in
+-// receive-wait at probe time.  A finite receive timeout bounds it.  50 ms is
+-// far above the worst-case Meta round-trip (~3 ms under load per cyclictest),
+-// so a responsive VFS namespace server is never falsely timed out, while a
+-// silent cap is abandoned after 50 ms instead of hanging the shell.
+-enum { Vfs_meta_rcv_us = 50000 };
+-
++// Enumeration may probe arbitrary initial capabilities. Avoid waiting for
++// those peers to accept a message. An explicit open can race a busy ROM
++// server on another core, so allow a bounded send for that probe. Both
++// paths must bound receive as a silent peer may accept and never reply.
+ static inline l4_timeout_t
+-meta_call_timeout() noexcept
++meta_call_timeout(unsigned send_us = 0) noexcept
+ {
+-  return l4_timeout(L4_IPC_TIMEOUT_0, l4_timeout_from_us(Vfs_meta_rcv_us));
++  return l4_timeout(send_us ? l4_timeout_from_us(send_us) : L4_IPC_TIMEOUT_0,
++                    l4_timeout_from_us(50000));
+ }
+
+-// Bounded probe via Meta::num_interfaces() (opcode 0, no args).  Returns false
+-// if the cap is unresponsive — either not in a receive-wait (send fails fast)
+-// or in receive-wait but not replying (receive times out after 50 ms) — so
+-// callers can skip the slow interface()/supports() IPC without risking a hang.
+ static bool
+ meta_probe(l4_cap_idx_t cap) noexcept
+ {
+@@ -58,7 +47,7 @@ meta_probe(l4_cap_idx_t cap) noexcept
+   l4_msg_regs_t *mr = l4_utcb_mr_u(u);
+   mr->mr[0] = 0;  // Meta::num_interfaces() — no input args
+   l4_msgtag_t tag = l4_msgtag(L4_PROTO_META, 1, 0, 0);
+-  tag = l4_ipc_call(cap, u, tag, meta_call_timeout());
++  tag = l4_ipc_call(cap, u, tag, meta_call_timeout(10000));
+   return !l4_msgtag_has_error(tag);
+ }
+
 diff --git a/libc_backends/lib/l4re_file/mmap.cc b/libc_backends/lib/l4re_file/mmap.cc
 index 4bee82154..8431ab4e2 100644
 --- a/libc_backends/lib/l4re_file/mmap.cc
@@ -5,12 +54,12 @@ index 4bee82154..8431ab4e2 100644
 @@ -124,7 +124,8 @@ noexcept(noexcept(mlock2(__addr, len, flags)))
     *         considered for munlock, use a counter per page?)
     */
- 
+
 -  return 0;
 +  errno = ENOSYS;
 +  return -1;
  }
- 
+
  int mlock(const void *__addr, size_t __len)
 @@ -142,7 +143,8 @@ noexcept(noexcept(munlock(addr, len)))
     *     - unlock range in dataspace
@@ -20,17 +69,17 @@ index 4bee82154..8431ab4e2 100644
 +  errno = ENOSYS;
 +  return -1;
  }
- 
+
  int mlockall([[maybe_unused]] int flags)
 @@ -160,7 +162,8 @@ noexcept(noexcept(mlockall(flags)))
     *       see manpage...
     */
- 
+
 -  return 0;
 +  errno = ENOSYS;
 +  return -1;
  }
- 
+
  int munlockall(void)
 @@ -172,7 +175,8 @@ noexcept(noexcept(munlockall()))
     *     go to dataspace and unlock range
@@ -40,13 +89,59 @@ index 4bee82154..8431ab4e2 100644
 +  errno = ENOSYS;
 +  return -1;
  }
- 
+
  // Musl syscall wrappers
+diff --git a/libpthread/include/pthread.h b/libpthread/include/pthread.h
+index 9178ca36a..a0a6e0dbc 100644
+--- a/libpthread/include/pthread.h
++++ b/libpthread/include/pthread.h
+@@ -354,6 +354,13 @@ extern int pthread_mutex_timedlock (pthread_mutex_t *__restrict __mutex,
+ extern int pthread_mutex_unlock (pthread_mutex_t *__mutex) __THROW;
+
+
++/* Priority inheritance for process-private normal mutexes. */
++#define PTHREAD_PRIO_NONE 0
++#define PTHREAD_PRIO_INHERIT 1
++#define PTHREAD_PRIO_PROTECT 2
++extern int pthread_mutexattr_setprotocol(pthread_mutexattr_t *, int) __THROW;
++extern int pthread_mutexattr_getprotocol(const pthread_mutexattr_t *, int *) __THROW;
++
+ /* Functions for handling mutex attributes.  */
+
+ /* Initialize mutex attribute object ATTR with default attributes
 diff --git a/libpthread/src/mutex.c b/libpthread/src/mutex.c
-index 9ffc4173e..5914f9bd7 100644
+index 9ffc4173e..7ee6bd1a1 100644
 --- a/libpthread/src/mutex.c
 +++ b/libpthread/src/mutex.c
-@@ -31,7 +31,7 @@ L4_HIDDEN
+@@ -26,16 +26,45 @@
+
+ #include <l4/sys/compiler.h>
+
++/* Opt-in backend. The public mutex layout is unchanged. Reject unsupported
++   protocols at initialization rather than silently using a normal lock. */
++#define PI_BIT 0x100
++extern int __l4_pi_init(pthread_mutex_t *) __attribute__((weak));
++extern int __l4_pi_destroy(pthread_mutex_t *) __attribute__((weak));
++extern int __l4_pi_lock(pthread_mutex_t *, const struct timespec *, int) __attribute__((weak));
++extern int __l4_pi_unlock(pthread_mutex_t *) __attribute__((weak));
++
++int pthread_mutexattr_setprotocol(pthread_mutexattr_t *a, int protocol)
++{
++  if (protocol == PTHREAD_PRIO_PROTECT) return ENOTSUP;
++  if (protocol != PTHREAD_PRIO_NONE && protocol != PTHREAD_PRIO_INHERIT)
++    return EINVAL;
++  a->__mutexkind = (a->__mutexkind & ~PI_BIT) | (protocol == PTHREAD_PRIO_INHERIT ? PI_BIT : 0);
++  return 0;
++}
++
++int pthread_mutexattr_getprotocol(const pthread_mutexattr_t *a, int *protocol)
++{
++  *protocol = a->__mutexkind & PI_BIT ? PTHREAD_PRIO_INHERIT : PTHREAD_PRIO_NONE;
++  return 0;
++}
++
+ int
+ L4_HIDDEN
  __pthread_mutex_init(pthread_mutex_t * mutex,
                         const pthread_mutexattr_t * mutex_attr)
  {
@@ -55,7 +150,21 @@ index 9ffc4173e..5914f9bd7 100644
    mutex->__m_kind =
      mutex_attr == NULL ? PTHREAD_MUTEX_TIMED_NP : mutex_attr->__mutexkind;
    mutex->__m_count = 0;
-@@ -47,9 +47,6 @@ __pthread_mutex_destroy(pthread_mutex_t * mutex)
+   mutex->__m_owner = NULL;
++  if (mutex->__m_kind & PI_BIT) {
++    if (mutex->__m_kind != (PI_BIT | PTHREAD_MUTEX_TIMED_NP)
++        || !__l4_pi_init || !__l4_pi_destroy || !__l4_pi_lock || !__l4_pi_unlock)
++      return ENOTSUP;
++    return __l4_pi_init(mutex);
++  }
+   return 0;
+ }
+ L4_STRONG_ALIAS(__pthread_mutex_init, pthread_mutex_init)
+@@ -44,12 +73,10 @@ int
+ L4_HIDDEN
+ __pthread_mutex_destroy(pthread_mutex_t * mutex)
+ {
++  if (mutex->__m_kind & PI_BIT) return __l4_pi_destroy(mutex);
    switch (mutex->__m_kind) {
    case PTHREAD_MUTEX_ADAPTIVE_NP:
    case PTHREAD_MUTEX_RECURSIVE_NP:
@@ -65,8 +174,14 @@ index 9ffc4173e..5914f9bd7 100644
    case PTHREAD_MUTEX_ERRORCHECK_NP:
    case PTHREAD_MUTEX_TIMED_NP:
      if (mutex->__m_lock.__status != 0)
-@@ -70,7 +67,7 @@ __pthread_mutex_trylock(pthread_mutex_t * mutex)
- 
+@@ -65,12 +92,13 @@ int
+ L4_HIDDEN
+ __pthread_mutex_trylock(pthread_mutex_t * mutex)
+ {
++  if (mutex->__m_kind & PI_BIT) return __l4_pi_lock(mutex, NULL, 1);
+   pthread_descr self;
+   int retcode;
+
    switch(mutex->__m_kind) {
    case PTHREAD_MUTEX_ADAPTIVE_NP:
 -    retcode = __pthread_trylock(&mutex->__m_lock);
@@ -74,7 +189,7 @@ index 9ffc4173e..5914f9bd7 100644
      return retcode;
    case PTHREAD_MUTEX_RECURSIVE_NP:
      self = thread_self();
-@@ -78,7 +75,7 @@ __pthread_mutex_trylock(pthread_mutex_t * mutex)
+@@ -78,7 +106,7 @@ __pthread_mutex_trylock(pthread_mutex_t * mutex)
        mutex->__m_count++;
        return 0;
      }
@@ -83,8 +198,13 @@ index 9ffc4173e..5914f9bd7 100644
      if (retcode == 0) {
        mutex->__m_owner = self;
        mutex->__m_count = 0;
-@@ -107,7 +104,7 @@ __pthread_mutex_lock(pthread_mutex_t * mutex)
- 
+@@ -103,11 +131,12 @@ int
+ L4_HIDDEN
+ __pthread_mutex_lock(pthread_mutex_t * mutex)
+ {
++  if (mutex->__m_kind & PI_BIT) return __l4_pi_lock(mutex, NULL, 0);
+   pthread_descr self;
+
    switch(mutex->__m_kind) {
    case PTHREAD_MUTEX_ADAPTIVE_NP:
 -    __pthread_lock(&mutex->__m_lock, NULL);
@@ -92,7 +212,7 @@ index 9ffc4173e..5914f9bd7 100644
      return 0;
    case PTHREAD_MUTEX_RECURSIVE_NP:
      self = thread_self();
-@@ -115,7 +112,7 @@ __pthread_mutex_lock(pthread_mutex_t * mutex)
+@@ -115,7 +144,7 @@ __pthread_mutex_lock(pthread_mutex_t * mutex)
        mutex->__m_count++;
        return 0;
      }
@@ -101,7 +221,7 @@ index 9ffc4173e..5914f9bd7 100644
      mutex->__m_owner = self;
      mutex->__m_count = 0;
      return 0;
-@@ -141,44 +138,25 @@ L4_HIDDEN
+@@ -141,44 +170,26 @@ L4_HIDDEN
  __pthread_mutex_timedlock (pthread_mutex_t *mutex,
  			       const struct timespec *abstime)
  {
@@ -110,6 +230,7 @@ index 9ffc4173e..5914f9bd7 100644
 -
 -  if (__builtin_expect (abstime->tv_nsec, 0) < 0
 -      || __builtin_expect (abstime->tv_nsec, 0) >= 1000000000)
++  if (mutex->__m_kind & PI_BIT) return __l4_pi_lock(mutex, abstime, 0);
 +  int res = __pthread_mutex_trylock(mutex);
 +  if (res != EBUSY)
 +    return res;
@@ -119,7 +240,7 @@ index 9ffc4173e..5914f9bd7 100644
 +    return EDEADLK;
 +  if (abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000)
      return EINVAL;
- 
+
 -  switch(mutex->__m_kind) {
 -  case PTHREAD_MUTEX_ADAPTIVE_NP:
 -    __pthread_lock(&mutex->__m_lock, NULL);
@@ -159,9 +280,12 @@ index 9ffc4173e..5914f9bd7 100644
 +  return 0;
  }
  L4_STRONG_ALIAS(__pthread_mutex_timedlock, pthread_mutex_timedlock)
- 
-@@ -188,7 +166,7 @@ __pthread_mutex_unlock(pthread_mutex_t * mutex)
+
+@@ -186,9 +197,10 @@ int
+ L4_HIDDEN
+ __pthread_mutex_unlock(pthread_mutex_t * mutex)
  {
++  if (mutex->__m_kind & PI_BIT) return __l4_pi_unlock(mutex);
    switch (mutex->__m_kind) {
    case PTHREAD_MUTEX_ADAPTIVE_NP:
 -    __pthread_unlock(&mutex->__m_lock);
@@ -169,7 +293,7 @@ index 9ffc4173e..5914f9bd7 100644
      return 0;
    case PTHREAD_MUTEX_RECURSIVE_NP:
      if (mutex->__m_owner != thread_self())
-@@ -198,7 +176,7 @@ __pthread_mutex_unlock(pthread_mutex_t * mutex)
+@@ -198,7 +210,7 @@ __pthread_mutex_unlock(pthread_mutex_t * mutex)
        return 0;
      }
      mutex->__m_owner = NULL;
@@ -178,6 +302,24 @@ index 9ffc4173e..5914f9bd7 100644
      return 0;
    case PTHREAD_MUTEX_ERRORCHECK_NP:
      if (mutex->__m_owner != thread_self() || mutex->__m_lock.__status == 0)
+@@ -241,7 +253,7 @@ __pthread_mutexattr_settype(pthread_mutexattr_t *attr, int kind)
+       && kind != PTHREAD_MUTEX_ERRORCHECK_NP
+       && kind != PTHREAD_MUTEX_TIMED_NP)
+     return EINVAL;
+-  attr->__mutexkind = kind;
++  attr->__mutexkind = kind | (attr->__mutexkind & PI_BIT);
+   return 0;
+ }
+ L4_WEAK_ALIAS(__pthread_mutexattr_settype, pthread_mutexattr_settype)
+@@ -252,7 +264,7 @@ int
+ L4_HIDDEN
+ __pthread_mutexattr_gettype(const pthread_mutexattr_t *attr, int *kind)
+ {
+-  *kind = attr->__mutexkind;
++  *kind = attr->__mutexkind & ~PI_BIT;
+   return 0;
+ }
+ L4_WEAK_ALIAS(__pthread_mutexattr_gettype, pthread_mutexattr_gettype)
 diff --git a/libpthread/src/restart.h b/libpthread/src/restart.h
 index 46d64b2dc..c20d6fa11 100644
 --- a/libpthread/src/restart.h
@@ -187,7 +329,7 @@ index 46d64b2dc..c20d6fa11 100644
  #include <l4/sys/thread.h>
  #include <stdlib.h>
 +#include <time.h>
- 
+
  #include <l4/sys/types.h>
  #include <l4/sys/semaphore.h>
 @@ -35,10 +36,22 @@ static __inline__ void suspend(pthread_descr self)
@@ -228,10 +370,10 @@ index df62f3110..93921f25f 100644
 +  int priority; /* The thread can exit before an abandoned node is reaped. */
    int abandoned;		/* Atomic flag */
  };
- 
+
  static long wait_node_free_list;
  static int wait_node_free_list_spinlock;
- 
+
 -/* Allocate a new node from the head of the free list using an atomic
 -   operation, or else using malloc if that list is empty.  A fundamental
 -   assumption here is that we can safely access wait_node_free_list->next.
@@ -241,7 +383,7 @@ index df62f3110..93921f25f 100644
 +   including when one owner stalls and multiple callers keep timing out. */
 +static struct wait_node wait_pool[128];
 +static unsigned wait_pool_next;
- 
+
  static struct wait_node *wait_node_alloc(void)
  {
 @@ -296,13 +296,11 @@ static struct wait_node *wait_node_alloc(void)
@@ -253,13 +395,13 @@ index df62f3110..93921f25f 100644
 +      new_node = &wait_pool[wait_pool_next++];
      WRITE_MEMORY_BARRIER();
      __pthread_release(&wait_node_free_list_spinlock);
- 
+
 -    if (new_node == 0)
 -      return malloc(sizeof *wait_node_alloc());
 -
      return new_node;
  }
- 
+
 @@ -386,6 +384,7 @@ void __pthread_alt_lock(struct _pthread_fastlock * lock,
        wait_node.abandoned = 0;
        wait_node.next = (struct wait_node *) lock->__status;
@@ -279,7 +421,7 @@ index df62f3110..93921f25f 100644
 @@ -439,11 +439,8 @@ int __pthread_alt_timedlock(struct _pthread_fastlock * lock,
  #endif
    struct wait_node *p_wait_node = wait_node_alloc();
- 
+
 -  /* Out of memory, just give up and do ordinary lock. */
 -  if (p_wait_node == 0) {
 -    __pthread_alt_lock(lock, self);
@@ -287,7 +429,7 @@ index df62f3110..93921f25f 100644
 -  }
 +  if (!p_wait_node)
 +    return -EAGAIN;
- 
+
  #if defined TEST_FOR_COMPARE_AND_SWAP
    if (!__pthread_has_cas)
 @@ -461,6 +458,7 @@ int __pthread_alt_timedlock(struct _pthread_fastlock * lock,

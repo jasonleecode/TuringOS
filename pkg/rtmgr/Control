@@ -1,0 +1,2 @@
+requires: stdlibs compiler-rt libstdc++ l4re l4re_c l4util l4re-util turingos-interfaces libpthread
+provides: rt-pthread

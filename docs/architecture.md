@@ -1,5 +1,7 @@
 # TuringOS 的统一实时架构
 
+后续开发顺序、与 QNX 8.0 的行为差异及验收条件见[实时系统开发路线图](qnx-roadmap.md)。
+
 TuringOS 在同一个 Fiasco 微内核上运行实时任务、普通应用和用户态服务。构建入口决定把哪些程序装入镜像。Ned 在启动时给各进程分配调度权限、内存、内核对象和通信端点。运行中的每条任务链有自己的时限和资源约束。
 
 这套设计参考了 QNX 的[线程级调度](https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/kernel_SchedulingAlgorithms.html)和[按实时性要求组织服务](https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/what_is_realtime.html)。TuringOS 使用 Fiasco 和 L4Re 的现有机制。下图对应实际可构建的双核 `virt/control-demo`。
@@ -38,6 +40,12 @@ flowchart TB
 ```
 
 图中 CPU 编号表示启动配置授权的集合。内核、sigma0、Moe、Ned 和硬件中断另行分析。此入口使用定时器模拟输入，没有连接实体执行器。
+
+### 必须分核吗
+
+QNX 在 SMP 环境中允许线程跨核运行，也能通过 runmask 绑定到一个或一组核心。调度器在亲和性允许的就绪线程中按优先级调度。参见 [QNX 多核处理](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/multicore.html)和[调度规则](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.getting_started/topic/s1_procs_Scheduling_rules.html)。
+
+TuringOS 将绑核作为部署选择。上图的 `control-demo` 用 CPU 1 运行控制链，CPU 0 承载普通应用和常规服务。[rt-policy 同核实验](rt-policy.md) 把高优先级请求者、低优先级服务、持锁线程和计算负载都放到 CPU 0，CPU 1 接收虚拟 RTC 中断。单核系统可以采用优先级抢占，但任何共享服务、中断和阻塞时间都需要纳入分析。
 
 ## 同一内核上的两条路径
 

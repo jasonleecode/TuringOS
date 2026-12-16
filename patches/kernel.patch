@@ -1,0 +1,160 @@
+diff --git a/src/Kconfig b/src/Kconfig
+index e365cd620..fbbb1f0a0 100644
+--- a/src/Kconfig
++++ b/src/Kconfig
+@@ -242,2 +242,10 @@ config SYNC_CLOCK
+
++config TURINGOS_RT
++	bool "TuringOS ARM virt scheduling and self-trace experiment"
++	depends on ARM && SCHED_FIXED_PRIO && HAS_ONE_SHOT
++	default n
++	help
++	  Enable per-thread event buffers and the fixed-priority FIFO selector.
++	  Intended for the rt-service test image only.
++
+ config ONE_SHOT
+diff --git a/src/kern/context.cpp b/src/kern/context.cpp
+index 38053fd7b..f593c956c 100644
+--- a/src/kern/context.cpp
++++ b/src/kern/context.cpp
+@@ -318,6 +318,19 @@ public:
+
+ protected:
+   Cpu_number _home_cpu;
++#ifdef CONFIG_TURINGOS_RT
++  // Private per-thread buffer. Never expose kernel pointers or partner IDs.
++  Unsigned32 _rt_seq = 0;
++  Unsigned32 _rt_log[8][2] = {};
++  void rt_event(unsigned type, Unsigned64 us)
++  {
++    unsigned slot = _rt_seq++ % 8;
++    _rt_log[slot][0] = static_cast<Unsigned32>(us);
++    _rt_log[slot][1] = (type << 24)
++                      | (cxx::int_value<Cpu_number>(current_cpu()) << 8)
++                      | sched()->prio();
++  }
++#endif
+
+   /**
+    * Update consumed CPU time during each context switch and when
+@@ -1173,6 +1186,11 @@ Context::_switch_exec_common(Context *t, Helping_mode mode)
+   t->set_current_cpu(get_current_cpu());
+   switch_fpu(t);
+   update_consumed_time();
++#ifdef CONFIG_TURINGOS_RT
++  auto stamp = Timer::system_clock();
++  rt_event(1, stamp);
++  t->rt_event(2, stamp);
++#endif
+   switch_cpu(t);
+   return switch_handle_drq();
+ }
+diff --git a/src/kern/sched_context-fixed_prio.cpp b/src/kern/sched_context-fixed_prio.cpp
+index 73d727a66..4ef99b293 100644
+--- a/src/kern/sched_context-fixed_prio.cpp
++++ b/src/kern/sched_context-fixed_prio.cpp
+@@ -32,6 +32,10 @@ class Sched_context : public cxx::D_list_item
+
+ public:
+   typedef cxx::Sd_list<Sched_context> Fp_list;
++#ifdef CONFIG_TURINGOS_RT
++  // Reserved legacy quantum in the opt-in ARM experiment.
++  bool fifo() const { return _fifo; }
++#endif
+
+   class Ready_queue_base : public Ready_queue_fp<Sched_context>
+   {
+@@ -48,6 +52,9 @@ public:
+
+ private:
+   unsigned short _prio;
++#ifdef CONFIG_TURINGOS_RT
++  bool _fifo = false;
++#endif
+   Unsigned64 _quantum;
+   Unsigned64 _left;
+
+@@ -136,6 +143,10 @@ Sched_context::set(L4_sched_param const *_p)
+         _prio = 255;
+
+       _quantum = p->legacy_fixed_prio.quantum;
++#ifdef CONFIG_TURINGOS_RT
++      _fifo = _quantum == 0xffffffffU;
++      if (_fifo) _quantum = Config::Default_time_slice;
++#endif
+       if (p->legacy_fixed_prio.quantum == 0)
+         _quantum = Config::Default_time_slice;
+       return;
+@@ -148,6 +159,9 @@ Sched_context::set(L4_sched_param const *_p)
+       if (p->fixed_prio.prio > 255)
+         _prio = 255;
+
++#ifdef CONFIG_TURINGOS_RT
++      _fifo = false;
++#endif
+       _quantum = p->fixed_prio.quantum;
+       if (p->fixed_prio.quantum == 0)
+         _quantum = Config::Default_time_slice;
+diff --git a/src/kern/thread-ipc.cpp b/src/kern/thread-ipc.cpp
+index 5e9ae5639..fcb26e2e4 100644
+--- a/src/kern/thread-ipc.cpp
++++ b/src/kern/thread-ipc.cpp
+@@ -591,6 +591,9 @@ Thread::do_ipc(L4_msg_tag const &tag, Mword from_spec, Thread *partner,
+   assert (cpu_lock.test());
+   assert (this == current());
+
++#ifdef CONFIG_TURINGOS_RT
++  rt_event(partner ? (have_receive ? 3 : 4) : 5, Timer::system_clock());
++#endif
+   bool do_switch = false;
+
+   assert (!(state() & Thread_ipc_mask));
+diff --git a/src/kern/thread_object.cpp b/src/kern/thread_object.cpp
+index a2d90a7fc..89a519a19 100644
+--- a/src/kern/thread_object.cpp
++++ b/src/kern/thread_object.cpp
+@@ -719,8 +719,27 @@ Thread_object::handle_sys_thread_stats_remote(Drq *, Context *self, void *data)
+  */
+ PRIVATE inline NOEXPORT
+ L4_msg_tag
+-Thread_object::sys_thread_stats(L4_msg_tag const &/*tag*/, Utcb const * /*utcb*/, Utcb *out)
++Thread_object::sys_thread_stats(L4_msg_tag const &tag, Utcb const *utcb, Utcb *out)
+ {
++#ifdef CONFIG_TURINGOS_RT
++  // A two-word self query is distinct from the public one-word CPU clock.
++  if (tag.words() == 2 && utcb->values[1] == 0x52545431)
++    {
++      if (this != current())
++        return commit_result(-L4_err::EPerm);
++      out->values[0] = 0x52545431;
++      out->values[1] = _rt_seq;
++      for (unsigned i = 0; i < 8; ++i)
++        {
++          out->values[2 + 2*i] = _rt_log[i][0];
++          out->values[3 + 2*i] = _rt_log[i][1];
++        }
++      return commit_result(0, 18);
++    }
++#else
++  (void)tag;
++  (void)utcb;
++#endif
+   Clock::Time value;
+
+   if (home_cpu() != current_cpu())
+diff --git a/src/kern/timeslice_timeout.cpp b/src/kern/timeslice_timeout.cpp
+index 2ef6c8ced..0cd0f582d 100644
+--- a/src/kern/timeslice_timeout.cpp
++++ b/src/kern/timeslice_timeout.cpp
+@@ -41,6 +41,10 @@ Timeslice_timeout::expired() override
+   if (sched)
+     {
+       sched->replenish();
+-      rq.requeue(sched);
++#ifdef CONFIG_TURINGOS_RT
++      // FIFO peers rotate on blocking or explicit yield, not on expiration.
++      if (!sched->fifo())
++#endif
++        rq.requeue(sched);
+       rq.invalidate_sched();
+     }

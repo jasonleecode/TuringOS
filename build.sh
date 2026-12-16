@@ -44,6 +44,10 @@ source "$CONF_DIR/boards/$BOARD.conf"
 mkdir -p "$BUILD_OUT"
 BUILD_OUT=$(cd "$BUILD_OUT" && pwd -P)
 KERNEL_BUILD="$BUILD_OUT/kernel_$BUILD_KEY"
+# Keep the experimental scheduler configuration out of the standard kernel.
+if [[ $requested_entry == rt-service && $BOARD == virt ]]; then
+    KERNEL_BUILD="${KERNEL_BUILD}_service"
+fi
 L4RE_BUILD="$BUILD_OUT/l4re_$BUILD_KEY"
 ARTIFACTS="$BUILD_OUT/artifacts/$BOARD"
 # The shell retains the open file description while make, packaging or clean runs.
@@ -76,6 +80,7 @@ ensure_submodule() {
 
 init_sources() {
     ensure_submodule kernel Makefile
+    python3 "$PROJ_ROOT/tools/build_packages.py" kernel "$PROJ_ROOT"
     # Resolve the revision only after the kernel has been initialized.
     : "${SOURCE_DATE_EPOCH:=$(git -C "$KERNEL_DIR" log -1 --format=%ct 2>/dev/null || echo 0)}"
     [[ $SOURCE_DATE_EPOCH =~ ^[0-9]+$ && ${KBUILD_BUILD_VERSION:-1} =~ ^[0-9]+$ ]] || error "Invalid kernel build epoch or version"
@@ -131,6 +136,18 @@ build_kernel() (
         info "imx6ul: 禁用 CONFIG_CPU_VIRT (mcimx6ul-evk 不支持 HYP 切换)"
         sed -i 's/^CONFIG_CPU_VIRT=y/# CONFIG_CPU_VIRT is not set/' "$KERNEL_BUILD/globalconfig.out"
         $MAKE -C "$KERNEL_BUILD" olddefconfig CROSS_COMPILE="$CROSS_COMPILE"
+    fi
+
+    if [[ $requested_entry == rt-service && $BOARD == virt ]]; then
+        local config="$KERNEL_BUILD/globalconfig.out"
+        if ! grep -qx CONFIG_TURINGOS_RT=y "$config" || ! grep -qx CONFIG_ONE_SHOT=y "$config"; then
+            sed -i '/CONFIG_TURINGOS_RT\|CONFIG_ONE_SHOT/d' "$config"
+            printf '%s\n' CONFIG_TURINGOS_RT=y CONFIG_ONE_SHOT=y >>"$config"
+            $MAKE -C "$KERNEL_BUILD" olddefconfig CROSS_COMPILE="$CROSS_COMPILE"
+        fi
+        for option in TURINGOS_RT ONE_SHOT FINE_GRAINED_CPUTIME; do
+            grep -qx "CONFIG_$option=y" "$config" || error "Required experiment option $option unavailable"
+        done
     fi
 
     # 编译内核
@@ -287,7 +304,11 @@ publish_kernel() (
     temp=$(mktemp -d "$BUILD_OUT/.fiasco.XXXXXX")
     trap 'rm -rf "$temp"' EXIT
     "${CROSS_COMPILE}objcopy" -R .gnu_debuglink "$KERNEL_BUILD/fiasco" "$temp/fiasco"
-    publish "$temp/fiasco" "$ARTIFACTS/fiasco"
+    if [[ $requested_entry == rt-service ]]; then
+        publish "$temp/fiasco" "$ARTIFACTS/rt-service/fiasco"
+    else
+        publish "$temp/fiasco" "$ARTIFACTS/fiasco"
+    fi
 )
 
 pack() (
@@ -319,7 +340,9 @@ collect() {
     publish "$image" "$ARTIFACTS/$entry/bootstrap.elf"
 }
 case "$target" in
-    cleanall) rm -rf "$L4RE_BUILD" "$KERNEL_BUILD" "$ARTIFACTS" "$BUILD_OUT/.last-build-$BOARD.json" ;;
+    cleanall)
+        rm -rf "$L4RE_BUILD" "$BUILD_OUT/kernel_$BUILD_KEY" "$ARTIFACTS" "$BUILD_OUT/.last-build-$BOARD.json"
+        if [[ $BOARD == virt ]]; then rm -rf "$BUILD_OUT/kernel_virt_service"; fi ;;
     clean)
         if [[ -d $KERNEL_BUILD ]]; then "$MAKE" -C "$KERNEL_BUILD" clean; fi
         if [[ -d $L4RE_BUILD ]]; then board_make clean; rm -rf "$L4RE_BUILD/images"; fi

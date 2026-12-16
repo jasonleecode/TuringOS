@@ -1,0 +1,167 @@
+diff --git a/libpthread/include/pthread.h b/libpthread/include/pthread.h
+index 9178ca36a..a0a6e0dbc 100644
+--- a/libpthread/include/pthread.h
++++ b/libpthread/include/pthread.h
+@@ -354,6 +354,13 @@ extern int pthread_mutex_timedlock (pthread_mutex_t *__restrict __mutex,
+ extern int pthread_mutex_unlock (pthread_mutex_t *__mutex) __THROW;
+
+
++/* Priority inheritance for process-private normal mutexes. */
++#define PTHREAD_PRIO_NONE 0
++#define PTHREAD_PRIO_INHERIT 1
++#define PTHREAD_PRIO_PROTECT 2
++extern int pthread_mutexattr_setprotocol(pthread_mutexattr_t *, int) __THROW;
++extern int pthread_mutexattr_getprotocol(const pthread_mutexattr_t *, int *) __THROW;
++
+ /* Functions for handling mutex attributes.  */
+
+ /* Initialize mutex attribute object ATTR with default attributes
+--- a/libpthread/src/mutex.c
++++ b/libpthread/src/mutex.c
+@@ -26,6 +26,29 @@
+
+ #include <l4/sys/compiler.h>
+
++/* Opt-in backend. The public mutex layout is unchanged. Reject unsupported
++   protocols at initialization rather than silently using a normal lock. */
++#define PI_BIT 0x100
++extern int __l4_pi_init(pthread_mutex_t *) __attribute__((weak));
++extern int __l4_pi_destroy(pthread_mutex_t *) __attribute__((weak));
++extern int __l4_pi_lock(pthread_mutex_t *, const struct timespec *, int) __attribute__((weak));
++extern int __l4_pi_unlock(pthread_mutex_t *) __attribute__((weak));
++
++int pthread_mutexattr_setprotocol(pthread_mutexattr_t *a, int protocol)
++{
++  if (protocol == PTHREAD_PRIO_PROTECT) return ENOTSUP;
++  if (protocol != PTHREAD_PRIO_NONE && protocol != PTHREAD_PRIO_INHERIT)
++    return EINVAL;
++  a->__mutexkind = (a->__mutexkind & ~PI_BIT) | (protocol == PTHREAD_PRIO_INHERIT ? PI_BIT : 0);
++  return 0;
++}
++
++int pthread_mutexattr_getprotocol(const pthread_mutexattr_t *a, int *protocol)
++{
++  *protocol = a->__mutexkind & PI_BIT ? PTHREAD_PRIO_INHERIT : PTHREAD_PRIO_NONE;
++  return 0;
++}
++
+ int
+ L4_HIDDEN
+ __pthread_mutex_init(pthread_mutex_t * mutex,
+@@ -36,6 +59,12 @@
+     mutex_attr == NULL ? PTHREAD_MUTEX_TIMED_NP : mutex_attr->__mutexkind;
+   mutex->__m_count = 0;
+   mutex->__m_owner = NULL;
++  if (mutex->__m_kind & PI_BIT) {
++    if (mutex->__m_kind != (PI_BIT | PTHREAD_MUTEX_TIMED_NP)
++        || !__l4_pi_init || !__l4_pi_destroy || !__l4_pi_lock || !__l4_pi_unlock)
++      return ENOTSUP;
++    return __l4_pi_init(mutex);
++  }
+   return 0;
+ }
+ L4_STRONG_ALIAS(__pthread_mutex_init, pthread_mutex_init)
+@@ -44,6 +73,7 @@
+ L4_HIDDEN
+ __pthread_mutex_destroy(pthread_mutex_t * mutex)
+ {
++  if (mutex->__m_kind & PI_BIT) return __l4_pi_destroy(mutex);
+   switch (mutex->__m_kind) {
+   case PTHREAD_MUTEX_ADAPTIVE_NP:
+   case PTHREAD_MUTEX_RECURSIVE_NP:
+@@ -62,6 +92,7 @@
+ L4_HIDDEN
+ __pthread_mutex_trylock(pthread_mutex_t * mutex)
+ {
++  if (mutex->__m_kind & PI_BIT) return __l4_pi_lock(mutex, NULL, 1);
+   pthread_descr self;
+   int retcode;
+
+@@ -100,6 +131,7 @@
+ L4_HIDDEN
+ __pthread_mutex_lock(pthread_mutex_t * mutex)
+ {
++  if (mutex->__m_kind & PI_BIT) return __l4_pi_lock(mutex, NULL, 0);
+   pthread_descr self;
+
+   switch(mutex->__m_kind) {
+@@ -140,4 +172,5 @@ __pthread_mutex_timedlock
+ {
++  if (mutex->__m_kind & PI_BIT) return __l4_pi_lock(mutex, abstime, 0);
+   int res = __pthread_mutex_trylock(mutex);
+   if (res != EBUSY)
+     return res;
+@@ -164,6 +197,7 @@
+ L4_HIDDEN
+ __pthread_mutex_unlock(pthread_mutex_t * mutex)
+ {
++  if (mutex->__m_kind & PI_BIT) return __l4_pi_unlock(mutex);
+   switch (mutex->__m_kind) {
+   case PTHREAD_MUTEX_ADAPTIVE_NP:
+     __pthread_alt_unlock(&mutex->__m_lock);
+@@ -219,7 +253,7 @@
+       && kind != PTHREAD_MUTEX_ERRORCHECK_NP
+       && kind != PTHREAD_MUTEX_TIMED_NP)
+     return EINVAL;
+-  attr->__mutexkind = kind;
++  attr->__mutexkind = kind | (attr->__mutexkind & PI_BIT);
+   return 0;
+ }
+ L4_WEAK_ALIAS(__pthread_mutexattr_settype, pthread_mutexattr_settype)
+@@ -230,7 +264,7 @@
+ L4_HIDDEN
+ __pthread_mutexattr_gettype(const pthread_mutexattr_t *attr, int *kind)
+ {
+-  *kind = attr->__mutexkind;
++  *kind = attr->__mutexkind & ~PI_BIT;
+   return 0;
+ }
+ L4_WEAK_ALIAS(__pthread_mutexattr_gettype, pthread_mutexattr_gettype)
+diff --git a/l4re_vfs/include/impl/ns_fs_impl.h b/l4re_vfs/include/impl/ns_fs_impl.h
+index 087ee2545..8d36a6592 100644
+--- a/l4re_vfs/include/impl/ns_fs_impl.h
++++ b/l4re_vfs/include/impl/ns_fs_impl.h
+@@ -29,28 +29,17 @@
+
+ namespace L4Re { namespace Core {
+
+-// Timeout for Meta probes sent to initial caps.  The *send* timeout is 0 so
+-// the call fails fast when the peer is not in a receive-wait.  But if the peer
+-// *is* receiving yet never replies — e.g. sigma0, which accepts the message
+-// and sends no answer — an L4_IPC_TIMEOUT_NEVER *receive* would block the
+-// caller forever.  That is the probabilistic `cd` / Tab-completion hang: it
+-// fires only in the window where an unresponsive cap happens to be in
+-// receive-wait at probe time.  A finite receive timeout bounds it.  50 ms is
+-// far above the worst-case Meta round-trip (~3 ms under load per cyclictest),
+-// so a responsive VFS namespace server is never falsely timed out, while a
+-// silent cap is abandoned after 50 ms instead of hanging the shell.
+-enum { Vfs_meta_rcv_us = 50000 };
+-
++// Enumeration may probe arbitrary initial capabilities. Avoid waiting for
++// those peers to accept a message. An explicit open can race a busy ROM
++// server on another core, so allow a bounded send for that probe. Both
++// paths must bound receive as a silent peer may accept and never reply.
+ static inline l4_timeout_t
+-meta_call_timeout() noexcept
++meta_call_timeout(unsigned send_us = 0) noexcept
+ {
+-  return l4_timeout(L4_IPC_TIMEOUT_0, l4_timeout_from_us(Vfs_meta_rcv_us));
++  return l4_timeout(send_us ? l4_timeout_from_us(send_us) : L4_IPC_TIMEOUT_0,
++                    l4_timeout_from_us(50000));
+ }
+
+-// Bounded probe via Meta::num_interfaces() (opcode 0, no args).  Returns false
+-// if the cap is unresponsive — either not in a receive-wait (send fails fast)
+-// or in receive-wait but not replying (receive times out after 50 ms) — so
+-// callers can skip the slow interface()/supports() IPC without risking a hang.
+ static bool
+ meta_probe(l4_cap_idx_t cap) noexcept
+ {
+@@ -58,6 +47,6 @@ meta_probe(l4_cap_idx_t cap) noexcept
+   l4_msg_regs_t *mr = l4_utcb_mr_u(u);
+   mr->mr[0] = 0;  // Meta::num_interfaces() — no input args
+   l4_msgtag_t tag = l4_msgtag(L4_PROTO_META, 1, 0, 0);
+-  tag = l4_ipc_call(cap, u, tag, meta_call_timeout());
++  tag = l4_ipc_call(cap, u, tag, meta_call_timeout(10000));
+   return !l4_msgtag_has_error(tag);
+ }

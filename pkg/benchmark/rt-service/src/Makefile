@@ -1,0 +1,6 @@
+PKGDIR ?= ..
+L4DIR ?= $(PKGDIR)/../../../l4mk
+TARGET = rt-service
+SRC_CC = main.cc schedule.cc
+REQUIRES_LIBS = libstdc++ l4re l4re_c l4util libpthread rt-pthread
+include $(L4DIR)/mk/prog.mk

@@ -7,7 +7,7 @@
 | 路径 | 已实施的约束 | 仍需注意 |
 |---|---|---|
 | [virtio-net](../pkg/netd/server/tx_ring.h) | 16 个独立 2 KiB 发送槽，按设备完成 ID 回收。发布和消费之间使用 DMA 屏障。队列满立即返回 `ERR_MEM`，异常完成停止复用 | 假定 virt 一致性 DMA，发送由 lwIP 核心锁串行化。永久停顿会持续背压，异常队列需要重启设备，未实现在线自动恢复 |
-| [互斥锁](../patches/l4re.patch) | 4 种互斥锁使用同一套等待队列。绝对实时时钟转换成 KIP 截止时间。每进程预留 128 个定时等待节点，池空返回 `EAGAIN`，超时返回 `ETIMEDOUT` | 超时节点在解锁时回收。持锁者停顿会消耗节点。没有实现优先级继承和执行预算，控制链不使用这些锁 |
+| [互斥锁](../patches/l4re.patch) | 4 种互斥锁使用同一套等待队列。绝对实时时钟转换成 KIP 截止时间。每进程预留 128 个定时等待节点，池空返回 `EAGAIN`，超时返回 `ETIMEDOUT` | 超时节点在解锁时回收。持锁者停顿会消耗节点。普通锁未启用优先级继承，控制链不使用这些锁。rt-service 单独链接了可选 PI 后端 |
 | 锁页 | 未实现的 `mlock`、`mlock2`、`mlockall` 和解锁操作报告 `ENOSYS` | 使用 Ned 提前映射和固定段，预触栈、预热 IPC。实际稳态缺页数仍需上板跟踪 |
 | [进程启动](../conf/native-shell.cfg) | 在 Ned 里为进程组指定 Moe 内存分配器、RM 工厂、内核对象工厂和调度代理。spawnd 在有界分配器下装载并传递相同权限，拒绝根分配器。调度代理对优先级取上限，拒绝空 CPU 交集 | 配额是组内共享上限。不同应用仍可互相争用组内资源。独立实时入口不启动 spawnd、网络、存储和 shell |
 
@@ -32,7 +32,7 @@
 ```sh
 export JOBS=12 BUILD_OUT="$(mktemp -d)"
 tools/ci_rt_host.sh
-for entry in rt-check rt-loop smp-spawn-bench-ci native-shell control-demo; do
+for entry in rt-check rt-loop rt-policy rt-service smp-spawn-bench-ci native-shell control-demo; do
     ENTRY=$entry ./build.sh --board virt all || exit 1
 done
 python3 tools/ci_realtime.py
@@ -42,10 +42,12 @@ python3 tools/ci_system_services.py --entry control-demo
 tools/ci_build_smoke.sh
 ```
 
-- `ci_rt_host.sh` 验证延迟回收、乱序、重复或越界完成、队列停顿、索引回绕、直方图、并发读取共享状态页以及模拟采集记录的验收逻辑。
+- `ci_rt_host.sh` 验证延迟回收、乱序、重复或越界完成、队列停顿、索引回绕、直方图、并发读取共享状态页以及模拟采集记录的验收逻辑。还检查优先级传递、死锁环、超时、锁交接顺序、预算更新和响应时间分析。
 - `rt-check` 用非零墙钟偏移测试锁，覆盖超时、池耗尽、解锁后重新获取和不支持锁页的错误。周期测试在两核上各取 50 个样本，周期 50 ms，要求零漏周期、零超限。一般 `cyclictest` 的 `-M` 默认为零，`-b` 单独限制迟到微秒数，`-c` 指定轮转分配的首个 CPU。
 - `rt-loop` 在 CPU 0 上运行定时器和低优先级计算负载，通过独立 IPC gate 向另一进程发送 64 字节请求并检查序号、响应和输出值。只允许一个未完成请求，共 50 次，周期 50 ms。超时终止，不重发过期动作。
-- 两个 QEMU 检查采用 40 ms 的**虚拟机功能门槛**。调试中一次 20 ms 周期、15 ms 阈值的运行出现 17.531 ms 最大迟到。保留原 `cyclictest` 入口的 1 ms 压力配置，硬件截止期独立验收。
+- [rt-service](rt-service.md) 在独立内核配置上核对双核消息与 pthread 继承、设备会话、RTC 中断读数、预算补充和同级轮转。
+- [rt-policy](rt-policy.md) 用同核竞争检验显式 IPC 和锁的优先级继承，验证协作预算，并用 QEMU GICv2 事件跟踪复核外设中断目标核心。
+- `rt-check` 和 `rt-loop` 采用 40 ms 的**虚拟机功能门槛**。调试中一次 20 ms 周期、15 ms 阈值的运行出现 17.531 ms 最大迟到。保留原 `cyclictest` 入口的 1 ms 压力配置，硬件截止期独立验收。
 - 系统服务测试使用临时磁盘和网络回显，检查 CPU 越界迁移、驻留内存与内核对象超额申请、进程授权及重启。另经 spawnd 的真实管道执行 512 轮 128 B 写入与读回，逐帧检查内容。默认要求吞吐至少 131072 B/s、最大单轮耗时至多 100 ms、客户线程 CPU 时间至多 500 ms。可通过 `PIPE_MIN_BPS`、`PIPE_MAX_NS`、`PIPE_MAX_CPU_US` 调整。线程时间受内核计时粒度影响，可能为零，不含服务端开销。
 - `ci_build_smoke.sh` 自建临时树，覆盖独立 procfs 和 cyclictest、冷构建、重复构建、删除产物、触碰静态库、板间隔离及 minimal。两个输出目录的一致性也可分别执行 `BUILD_OUT=... ./build.sh --board virt all` 后用 `cmp` 检查两个 `artifacts/virt/native-shell/bootstrap.elf`。
 
@@ -95,3 +97,29 @@ python3 tools/check_gpio.py edges.csv --serial serial.log --image "$image" \
 采集文件第一行是 `timestamp_ns,channel,level`，时间戳取同一外部时基。仅采集输入上升沿和所有输出边沿，依次为 `in,1` 和 `out,1` 或 `out,0`。检查器拒绝缺失、额外、错序和错误电平，输入间隔须在 10 至 20 ms 之间。每次延迟加仪器不确定度必须不大于 2 ms。报告记录板卡标识、镜像、串口日志及采集文件摘要。实验人员应核对所刷镜像与报告摘要一致。
 
 **尚无实体板实测。** 内部计时从 IRQ 交付后开始，不覆盖引脚到中断的时延。验收还需在指定频率、最大允许 IRQ 负载、缓存和总线干扰下，测定最长关中断区、调度阻塞、IPC 及输出写入开销，检查稳态缺页和栈高水位。只有这些上界与干扰假设支持截止期，并且同一镜像通过外部测量与故障测试，才能给出硬实时结论。
+
+### 在同一份采集上核对响应时间模型
+
+给上述 `check_gpio.py` 命令加上 `--model bounds.json` 可额外运行[固定优先级响应时间分析](../tools/rt_response.py)。不传模型时只报告本次采样最大值、计入仪器不确定度的 `observed_upper_ns` 和样本余量。提供模型时，还核对板号、所用镜像的 SHA-256、周期和截止期。工具不能自行确认板上运行的是这个文件。
+
+以下 JSON 为字段模板。需要实证的字段保留空值，工具会拒绝直接使用。时间单位均为 ns。请替换完整干扰源列表，记录所用频率、缓存、内核配置、测量或静态分析依据。
+
+```json
+{
+  "board": null,
+  "image_sha256": null,
+  "bounds_source": null,
+  "period_ns": 10000000,
+  "deadline_ns": 2000000,
+  "path_wcet_ns": null,
+  "release_jitter_ns": null,
+  "blocking_ns": null,
+  "interference": [
+    {"name": "timer", "min_interval_ns": null, "wcet_ns": null, "jitter_ns": null}
+  ]
+}
+```
+
+限于单核、固定优先级、一次只有一个请求的 GPIO 链。将整条链保守地按最低优先级计算。以外部边沿到线程可运行的释放延迟、整个路径的执行时间上界和累计阻塞上界之和作为 `base`。应计入中断屏蔽、调度、跨进程调用、缓存和总线干扰、输出写入及任何自挂起，避免漏项或重复。每个干扰源必须能保证任意长度为 `R` 的区间内至多有 `ceil((R + jitter) / min_interval)` 份工作，包括区间开始前尚未完成的工作。同优先级竞争者如能抢占执行时间也要计入。无法给出这些界时，该模型不适用。
+
+从 `R = base` 开始，迭代 `R_next = base + Σ ceil((R + jitter) / min_interval) × wcet`。基本递推见 [York 固定优先级分析第 3.1.2 节](https://www.cs.york.ac.uk/rts/static/papers/R%3ABurns%3A2005a.pdf#page=7)。达到不动点后报告 `conditional_bound_ns`、各源干扰和理论余量。超出截止期、未收敛、模型与实验不匹配或实测最大值加不确定度超出模型界均返回失败。计算结果只对给定上界和干扰假设有效。测试用的合成数据不能作为产品的 WCET 证据。

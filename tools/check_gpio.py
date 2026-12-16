@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import re
 
+from rt_response import analyze
+
 COUNT = 1000
 PERIOD_NS = 10_000_000
 DEADLINE_NS = 2_000_000
@@ -50,8 +52,11 @@ def main():
     p.add_argument("--serial", type=Path, required=True)
     p.add_argument("--image", type=Path, required=True)
     p.add_argument("--board-id", required=True)
+    p.add_argument("--model", type=Path, help="also check a board-specific response-time model")
     p.add_argument("--uncertainty-ns", type=int, required=True)
     args = p.parse_args()
+    if not args.board_id.strip():
+        p.error("missing board ID")
     log = args.serial.read_text(errors="replace")
     if (len(re.findall(r"RT_LOOP PASS source=irq samples=1000\b", log)) != 1
             or "GPIO READY input=12 output=13" not in log
@@ -68,6 +73,18 @@ def main():
     result["board"] = args.board_id
     for path in ("image", "capture", "serial"):
         result[path + "_sha256"] = hashlib.sha256(getattr(args, path).read_bytes()).hexdigest()
+    result["observed_upper_ns"] = result["max_ns"] + result["uncertainty_ns"]
+    result["observed_margin_ns"] = DEADLINE_NS - result["observed_upper_ns"]
+    if args.model:
+        data = args.model.read_bytes()
+        try:
+            analysis = analyze(data, args.board_id, result["image_sha256"], PERIOD_NS, DEADLINE_NS)
+        except ValueError as error:
+            p.error(str(error))
+        if result["observed_upper_ns"] > analysis["conditional_bound_ns"]:
+            p.error("measured maximum including uncertainty exceeds the model bound")
+        result["model_sha256"] = hashlib.sha256(data).hexdigest()
+        result["analysis"] = analysis
     print(json.dumps(result, sort_keys=True))
 
 

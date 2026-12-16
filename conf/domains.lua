@@ -9,6 +9,9 @@ local limits = {
   controller   = { mib=2,  kib=128, priority=81, pinned=true },
   input        = { mib=2,  kib=128, priority=80, pinned=true },
   load         = { mib=2,  kib=128, priority=1,  pinned=true },
+  manager      = { mib=2,  kib=192, priority=100, pinned=true },
+  participant  = { mib=2,  kib=128, priority=1,   pinned=true },
+  irq          = { mib=2,  kib=128, priority=85,  pinned=true },
 }
 
 function domains.scheduler(cpus, ceiling)

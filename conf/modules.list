@@ -309,3 +309,24 @@ module ned
 module io
 module bbb-rt-gpio.io
 module rt-loop
+
+entry rt-policy
+moe rt-policy.cfg
+module domains.lua
+module l4re
+module ned
+module io
+module rt-irq.io
+module rtmgr
+module rt-policy
+
+entry rt-service
+moe rt-service.cfg
+module domains.lua
+module l4re
+module ned
+module io
+module rt-irq.io
+module rtmgr
+module rt-policy
+module rt-service

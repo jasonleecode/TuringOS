@@ -4,11 +4,12 @@ cd "$(dirname "$0")/.."
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 for test in pkg/netd/tests/tx_ring_test.cc pkg/benchmark/tests/latency_stats_test.cc \
-            pkg/benchmark/tests/rt_status_test.cc; do
+            pkg/benchmark/tests/rt_status_test.cc pkg/rtmgr/tests/policy_test.cc; do
     "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pthread -O2 "$test" -o "$temp/test"
     "$temp/test"
 done
 python3 tools/products.py
+PYTHONDONTWRITEBYTECODE=1 python3 tools/test_rt_response.py
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tools python3 - <<'PY'
 from check_gpio import COUNT, DEADLINE_NS, PERIOD_NS, verify
 
@@ -24,5 +25,5 @@ for data, margin in [(edges, 2), (edges[:-1], 0), (edges[1:], 0),
     except ValueError:
         continue
     raise AssertionError("accepted an invalid trace")
-print("PASS TX ring, latency histogram, status page and synthetic GPIO trace checks")
+print("PASS priority inheritance, CPU budget, TX ring, latency histogram, status page and synthetic GPIO trace checks")
 PY

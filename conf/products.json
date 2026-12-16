@@ -197,6 +197,25 @@
       "benchmark/cyclictest"
     ]
   },
+  "rt-service": {
+    "profile": "bench",
+    "board": "virt",
+    "packages": [
+      "rtmgr",
+      "benchmark/rt-service",
+      "benchmark/rt-policy",
+      "io/io"
+    ]
+  },
+  "rt-policy": {
+    "profile": "bench",
+    "board": "virt",
+    "packages": [
+      "rtmgr",
+      "benchmark/rt-policy",
+      "io/io"
+    ]
+  },
   "rt-loop": {
     "profile": "rt",
     "board": "virt",
