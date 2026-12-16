@@ -1,5 +1,7 @@
 # shell-exec 设计文档
 
+> 本文记录设计过程。当前源码位置见[源码布局](../architecture/source-layout.md)，运行与测试步骤见[文档导航](../README.md)。
+
 ## 1. 背景与定位
 
 ### 1.1 当前系统状态

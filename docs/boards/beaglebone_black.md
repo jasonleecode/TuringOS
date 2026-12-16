@@ -1,15 +1,33 @@
 # BeagleBone Black (AM335x) 适配说明
 
-## 已完成的工作
+[文档导航](../README.md) · [板级配置](../../conf/boards/bbb/board.conf) · [GPIO 实验台](../architecture/rt-validation.md#bbb-实验台的时间合同)
+
+当前已完成镜像构建和 ELF 结构检查。AM335x 需要在真实 BBB 上验证启动和外设时序。通用串口入口为 `bbb-native-shell`，专用的 `bbb-rt-gpio` 会改变 GPIO 引脚方向，使用前请阅读实验台的接线与验收条件。
+
+## 构建与镜像检查
+
+默认开发入口通过 authd 验证串口登录。构建前按[启动配置](../architecture/boot-entry-config.md)准备 `$BUILD_OUT/credentials/bbb/board-shadow`。未提供文件时 ROM 中的账号列表为空。以下命令在宿主机执行。
+
+```sh
+ENTRY=bbb-native-shell ./build.sh --board bbb all
+./run_qemu.sh --board bbb --check bbb-native-shell
+readelf -l "${BUILD_OUT:-build}/artifacts/bbb/bbb-native-shell/bootstrap.elf"
+```
+
+发布镜像位于 `build/artifacts/bbb/bbb-native-shell/bootstrap.elf`。默认内核构建目录为 `build/kernel_arm/`。指定 `BUILD_OUT` 时用该路径替换 `build/`。
+
+**上板前核对地址。** 本次检查的 `bbb-native-shell` ELF 入口和首个 LOAD 段物理地址均为 `0x81000000`。旧说明中的 `0x80000000` 是 RAM 基址，直接用它生成 uImage 会与这份镜像的入口不一致。部署前请按实际 ELF、U-Boot 配置和板上可用内存核对装载地址、入口及镜像占用范围。`--check` 只读取 ELF 头，未启动板卡。
+
+## 代码与设备配置
 
 ### 主仓库
 
 | 文件 | 说明 |
 |------|------|
 | `conf/boards/bbb/bbb-hw.io` | IO 服务硬件配置（UART0、GPIO1、I2C1、RTC） |
-| `conf/profiles/dev/bbb-native-shell.cfg` | ned 启动配置：io → rtc server → native_shell |
+| `conf/profiles/dev/bbb-native-shell.cfg` | ned 启动配置：io、RTC 与 authd 服务，随后启动 native_shell |
 
-### 子模块（需在各子模块仓库中单独提交）
+### 内核、平台与驱动
 
 **kernel 子模块：**
 - `kernel/src/templates/globalconfig.out.arm-omap3-am33xx`
@@ -39,22 +57,6 @@
 | McSPI0 | 0x48030000 | 65 | CM_PER + 0x4C |
 | RTC | 0x44E3E000 | 75 | CM_WKUP（已上电） |
 | Timer1（1ms）| — | 67 | CM_PER + 0x80 |
-
----
-
-## 构建方法
-
-```bash
-# 交叉编译器要求 arm-linux-gnueabihf-，GCC 11+
-export CROSS_COMPILE=arm-linux-gnueabihf-
-
-# 构建全部
-./build.sh --board bbb all
-```
-
-构建产物：
-- `build/kernel_arm/fiasco` — Fiasco.OC 微内核
-- `build/l4re_arm/images/bootstrap_bbb.elf` — 可烧录的 ELF 镜像
 
 ---
 

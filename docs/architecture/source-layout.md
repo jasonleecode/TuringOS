@@ -32,6 +32,26 @@ ENTRY=rt-service ./build.sh --board virt all
 - `minimal` 用于最小启动，`dev` 用于开发系统，`rt` 用于独立控制路径，`bench` 用于基准和实验。分类决定镜像内容，调度仍以线程为单位。`control-demo` 属于 dev，`rt-service` 属于 bench。
 - [配置校验](../../tools/build/products.py)和打包使用同一份资源搜索路径，依次查当前板、当前场景、共享配置与上游示例。BBB 和 RPi4 可通过 `$BUILD_OUT/credentials/<board>/board-shadow` 覆盖空凭据文件。
 
+## 配置和增量构建
+
+从仓库根目录运行 `./build.sh`。GNU Make 4+、Python 3.8+ 和 Perl 用于构建。交互配置还需 flex 和 bison。macOS 上安装 GNU Make 后脚本会优先使用 `gmake`。
+
+| 目的 | 命令 |
+|---|---|
+| 交互配置 | `./build.sh --board virt menuconfig` |
+| 构建内核或用户态 | `./build.sh --board virt kernel` 或 `./build.sh --board virt l4re` |
+| 复用内核、检查入口依赖后打包 | `ENTRY=native-shell ./build.sh --board virt bootstrap` |
+| 限制并行度 | `JOBS=12 ./build.sh --board virt all` 或 `make -j12 BOARD=virt O=build all` |
+| 只检查单包及依赖 | `./build.sh --board virt --pkg klog --compile-only` |
+| 重链受影响程序并打包 | `ENTRY=native-shell ./build.sh --board virt --pkg klog` |
+| 冷构建与增量回归 | `tests/host/ci_build_smoke.sh`，使用独立测试目录 |
+
+`allnoconfig` 关闭可选产品包。关闭 `PKG_NATIVE_SHELL` 后默认生成 `minimal`，仍可用 `ENTRY` 指定其他入口。内核、用户态和发布文件按板型隔离。`rt-service` 另用 `kernel_virt_service` 目录构建实验内核。
+
+重复执行相同命令时，构建器核对源码、工具、环境和输出记录。设置 `TURINGOS_FAST_BUILD=0` 可强制执行完整的 Make 依赖检查。内核版本时间默认取内核提交时间，可用 `SOURCE_DATE_EPOCH` 和 `KBUILD_BUILD_VERSION` 指定时间和编号。
+
+`./build.sh --board virt clean` 清理该板的构建产物和发布镜像。`cleanall` 还会移除对应内核、L4Re 构建目录和板级缓存。需要保留当前配置时，可为新构建设置独立的 `BUILD_OUT`。
+
 ## 迁移脚本
 
 仓库根部的 `build.sh`、`run_qemu*.sh` 和 Makefile 仍然可用。直接调用旧工具路径的脚本需更新。

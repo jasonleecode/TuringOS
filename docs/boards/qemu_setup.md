@@ -1,95 +1,89 @@
-# QEMU 测试环境
+# QEMU ARM virt 使用指南
 
-## 快速开始
+[返回文档导航](../README.md) · [Shell 和应用](../shell_guide.md) · [其他启动入口](../architecture/boot-entry-config.md)
 
-```bash
-# 构建
-make -C build/l4re_virt
+以下命令在宿主机的仓库根目录执行。先按[环境说明](../../README.md#在-qemu-启动并打开桌面)准备交叉编译器、QEMU 和磁盘工具。
 
-# 运行（默认进入 native shell）
-./run_qemu_virt.sh
+## 启动、登录和退出
+
+```sh
+ENTRY=native-shell ./build.sh --board virt all
+./run_qemu_virt.sh --cfg native-shell --gtk
 ```
 
-退出 QEMU：`Ctrl-A X`
+启动器默认使用两颗 Cortex-A15、48 MiB 内存、800×600 ramfb、GTK、虚拟键盘和触控板。串口连接启动命令所在的终端。图形窗口在桌面程序运行前可能没有内容。
 
-## 平台参数
+1. 在终端的 `login:` 提示后输入用户名。首次创建的开发盘使用 `root` 和 `12345678`。
+2. 登录后在 `turingos>` 输入 `run lvgl-desktop &`。出现 `lvgl-desktop: UI loop running` 表示程序已进入图形事件循环。
+3. 单击图形窗口左下角的「开始」，可切换壁纸、打开应用或退出桌面。桌面和 `lvgl-demo` 共用显示与输入设备，一次运行一个。
+4. 关闭 GTK 窗口可结束本次模拟。串口模式可在启动终端按 `Ctrl+C`。启动器使用 `-serial stdio -monitor none`。
 
-| 参数     | 值                            |
-|----------|-------------------------------|
-| 模拟 CPU | Cortex-A15 (ARMv7-A)          |
-| 内存     | 256 MB                        |
-| UART     | PL011                         |
-| 中断控制 | GICv2                         |
-| 启动入口 | `native-shell`（默认）        |
+## 常用选项
 
-## 启动选项
+以下每行单独启动一个实例。多个实例同时运行时需要独立的磁盘和互不冲突的网络端口。
 
-```bash
-# 默认（native shell）
-./run_qemu_virt.sh
-
-# 启用网络，主机端口 5555 → 客户机 5000
-./run_qemu_virt.sh --net-tcp
-
-# 自定义主机端口
-./run_qemu_virt.sh --net-tcp --host-port 8080
+```sh
+./run_qemu_virt.sh --headless
+./run_qemu_virt.sh --gtk --fb-res 1024x768
+./run_qemu_virt.sh --vnc 5901
+./run_qemu_virt.sh --no-net
+./run_qemu_virt.sh --help
 ```
 
-镜像选择规则：默认优先 `bootstrap_native-shell.elf`；`--net-tcp` 时优先 `bootstrap_tcp-server.elf`。
+- `--headless` 保留帧缓冲与输入设备，关闭显示输出。需要窗口时，退出后用 `--gtk` 或 `--vnc` 重新启动。
+- `--vnc 5901` 监听宿主机回环地址，可用 `vncviewer localhost:1` 查看。仍需在串口登录并启动桌面。
+- `--smp N` 指定核心数。复现 `control-demo`、`rt-policy` 和 `rt-service` 回归时使用 `--smp 2`。
+- `--cfg NAME` 选择已构建的镜像。默认加载 `native-shell`，关闭 `PKG_NATIVE_SHELL` 时默认加载 `minimal`。启动器优先读取 `$BUILD_OUT/artifacts/virt/NAME/bootstrap.elf`，未设置 `BUILD_OUT` 时使用仓库的 `build/` 目录。
 
-## 预期启动输出
+## 磁盘与凭据
 
-```
-L4 Bootstrapper
-  RAM: 0000000040000000 - 000000004fffffff: 256.0 MiB
-  Loading fiasco
-  Loading sigma0
-  Loading moe
-  Starting kernel fiasco at ...
+默认开发盘为 `build/virt_disk.img`，首次启动创建 100 MiB 的 raw ext4 镜像。`--disk 512M` 仅在新建磁盘时指定容量。`--disk-image PATH` 选择已有的非空 raw 镜像。使用 `--no-disk` 会使依赖盘内凭据的登录不可用。
 
-TuringOS Native Shell
-Type 'help' for available commands.
+已有磁盘使用 `/ext4/etc/shadow`。缺少凭据时，`authd` 会拒绝登录。确需重新初始化开发盘时，先关闭使用该盘的 QEMU 并备份磁盘。下列命令会替换盘内的 shadow 文件。
 
-turingos>
+```sh
+tools/run/seed_auth.sh --disk build/virt_disk.img
 ```
 
-## 网络测试
+## 网络回显
 
-```bash
-# 终端 1：启动 QEMU
-./run_qemu_virt.sh --net-tcp
+默认启用用户态网络，宿主 TCP 5555 转发到客户机 5000，UDP 5556 转发到客户机 5001。`--host-port 8080` 只修改 TCP 转发的宿主端口。先在客户机运行以下命令。
 
-# 终端 2：连接
+```sh
+ifconfig
+run tcpecho 5000
+```
+
+再从宿主机的另一个终端发送测试数据。
+
+```sh
 python3 tools/run/tcp_client.py --port 5555
 ```
 
-## 调试
+## 排障
 
-### QEMU 调试日志
+| 现象 | 检查方法 |
+|---|---|
+| 找不到镜像 | 检查构建的 `ENTRY`、启动的 `--cfg` 及两条命令的 `BUILD_OUT` 是否一致 |
+| 窗口空白 | 回到串口终端登录。确认入口是 `native-shell` 或 `control-demo`，然后启动桌面 |
+| 只有测试输出，没有登录提示 | `rt-service` 等独立镜像只运行实验，改用开发入口 |
+| GTK 初始化失败 | 无图形会话时使用 `--headless` 或 `--vnc` |
+| 端口占用 | 关闭其他实例，调整 TCP 端口，或用 `--no-net` 运行无需网络的工作 |
+| 加载后重启 | 用 `./run_qemu.sh --board virt --check native-shell` 查看 ELF 信息，确认目标架构和入口 |
 
-```bash
-qemu-system-arm -M virt -cpu cortex-a15 -m 256M \
-    -kernel build/l4re_virt/images/bootstrap_native-shell.elf \
-    -nographic -serial mon:stdio \
-    -d guest_errors,unimp,cpu_reset -D /tmp/qemu.log
+### 内核调试
+
+下例让 CPU 在引导前暂停，只连接串口，适合排查早期启动。需要完整设备时，按[启动器](../../tools/run/run_qemu_virt.sh)的实际设备参数补齐。用两个宿主终端分别执行。
+
+```sh
+qemu-system-arm -M virt -cpu cortex-a15 -m 48M -smp 2 \
+  -kernel build/artifacts/virt/native-shell/bootstrap.elf \
+  -display none -serial stdio -monitor none -nic none \
+  -d guest_errors,unimp,cpu_reset -D /tmp/turingos-qemu.log -s -S
 ```
 
-### GDB 远程调试
-
-```bash
-# 终端 1：等待 GDB 连接
-qemu-system-arm -M virt -cpu cortex-a15 -m 256M \
-    -kernel build/l4re_virt/images/bootstrap_native-shell.elf \
-    -nographic -serial mon:stdio -s -S
-
-# 终端 2
+```sh
 arm-linux-gnueabihf-gdb build/kernel_virt/fiasco.debug
-(gdb) target remote :1234
-(gdb) continue
 ```
 
-## 常见问题
-
-**无输出或 CPU reset**：使用了错误平台的内核，重新构建 `make -C build/l4re_virt`。
-
-**模块移动警告** `Moving up to N modules behind 41100000`：正常行为，bootstrap 自动调整模块位置。
+在 GDB 中执行 `target remote :1234` 和 `continue`。若调试 `rt-service`，同时换用对应镜像和 `build/kernel_virt_service/fiasco.debug`。

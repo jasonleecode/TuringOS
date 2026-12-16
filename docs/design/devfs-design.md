@@ -1,5 +1,7 @@
 # TuringOS devfs 设计方案
 
+> 本文记录设计过程。当前源码位置见[源码布局](../architecture/source-layout.md)，运行与测试步骤见[文档导航](../README.md)。
+
 > 目标：在 L4Re VFS 层实现 `/dev` 虚拟文件系统，让 native_shell 及所有用户态程序
 > 可以通过标准 POSIX 接口（`open / read / write / ioctl`）访问系统设备。
 

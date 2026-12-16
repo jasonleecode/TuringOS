@@ -1,5 +1,7 @@
 # spawn server 设计文档
 
+> 本文记录设计过程。当前源码位置见[源码布局](../architecture/source-layout.md)，运行与测试步骤见[文档导航](../README.md)。
+
 ## 1. 背景与动机
 
 ### 1.1 当前状态（Method C）
@@ -356,7 +358,7 @@ App_model::open_from_ext4(const char *path)
 **实际采用方案**：spawnd 在构造时创建一个专用 reaper pthread，所有 parent_gate 都绑定到
 这个线程。子进程 `l4_ipc_call(parent)` 由 reaper 线程接收，reaper 标记 `EXITED`，
 然后 `l4_ipc_reply_and_wait` 回复并等下一个。`do_wait` 只做轮询（10 ms sleep），
-完全不碰 IPC，KR_REPLY 槽不受影响。详见 `docs/architecture/l4-ipc-exit-ipc.md`。
+完全不碰 IPC，KR_REPLY 槽不受影响。详见 [退出通知与回复槽](l4-ipc-exit-ipc.md)。
 
 关键约束（踩坑记录）：
 - gate 绑定（`l4_ipc_gate_bind_thread`）必须在 `loader.launch()` **之前**，否则子进程的

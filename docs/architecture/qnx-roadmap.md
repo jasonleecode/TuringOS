@@ -1,12 +1,12 @@
 # TuringOS 实时系统开发路线图
 
-2026-12-16 · 参照 QNX SDP 8.0 · 覆盖当前工作区的实验实现
+2026-12-16 · 参照 QNX SDP 8.0 · 实验基线 `7cc7a98`
 
 目标是在同一个 Fiasco / L4Re 系统中，让实时线程和普通应用共存。用户态服务在处理请求时保留调用者的实时性要求，驱动故障时有明确的响应，整条控制链的最坏耗时可以分析和验证。优先对齐可观察的行为与开发接口，保留 L4 的能力授权、地址空间和现有启动体系。暂不承诺 QNX 二进制兼容。
 
 ## 实施进度
 
-已启动十项工作。[跨核设备服务实验](rt-service.md) 列出每项已实现的机制、测试和剩余范围。以下基线用于对照实验启动前的能力，P0 表格中的验收条件仍是完整目标。
+开发顺序和可复现的验收场景见[当前待办](../todo.md)。[跨核设备服务实验](rt-service.md) 列出每项已实现的机制、测试和剩余范围。以下基线用于对照实验启动前的能力，P0 表格中的验收条件仍是完整目标。
 
 ## 当前仍阻塞硬实时验收的 P0
 
@@ -30,9 +30,9 @@
 | 同步和预算 | [互斥锁优先级继承](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/p/pthread_mutexattr_setprotocol.html)与 [Sporadic 高低优先级切换、预算补充](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/kernel_Sporadic_scheduling.html) | 实验支持 4 把托管锁，普通 pthread 锁尚未接入。1 ms 采样、固定窗口降级和协作等待已验证。10 ms 配额下单窗口总 CPU 峰值为 11–12 ms，包含降级后执行，尚缺高优先级执行时间的单独统计 |
 | 用户态设备服务 | [资源管理器按路径接收标准文件操作](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.user_guide/topic/os_intro_RESMGR.html)，[中断由关联线程处理](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.getting_started/topic/s1_inter_Handling.html) | 已有 [devfs](../../pkg/runtime/devfs/lib/devfs.cc)、[设备登记表](../../pkg/turingos-interfaces/include/device_table.h)与[驱动监督](../../pkg/services/devmgr/server/main.cc)。虚拟 RTC 的 IRQ 已验证定向交付，其他设备及实体板仍需验证 |
 
-## P0 · 先打通一条受控的跨进程调用链
+## P0 · 跨进程调用链的完整验收条件
 
-首个里程碑建议选取一个可注入延迟和故障的用户态设备服务。控制线程与普通客户端同时访问它，沿途经过真实 IPC、服务线程、互斥锁和设备完成事件。先在 QEMU 用可控事件源验证，再接入板上设备。现有 [rt-policy](rt-policy.md) 保留作对照。
+首个实验使用 `/dev/rtclock`。下一步要让真实用户态设备服务接受可控的延迟和故障注入。控制线程与普通客户端同时访问它，沿途经过真实 IPC、服务线程、互斥锁和设备完成事件。先在 QEMU 用可控事件源验证，再接入板上设备。现有 [rt-policy](rt-policy.md) 保留作对照。
 
 | 顺序 | 工作与落点 | 验收条件 |
 |---|---|---|

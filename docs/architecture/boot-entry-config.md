@@ -15,7 +15,7 @@ TuringOS 使用 L4Re 的 `modules.list` 机制管理启动项。virt 的开发�
 | `conf/boards/<board>/board.conf` | 板型、内核模板、L4Re 平台和 shell 入口 |
 | `pkg/turingos-interfaces/include/` | 独立导出的用户态 IPC 协议头 |
 
-## 当前启动项
+## 常用启动项
 
 | 入口 | 用途 |
 |------|------|
@@ -24,13 +24,15 @@ TuringOS 使用 L4Re 的 `modules.list` 机制管理启动项。virt 的开发�
 | `bbb-native-shell` | BBB 串口系统，shell 仅获得认证和 RTC 服务 |
 | `rt-check` | virt 锁超时、池耗尽和周期唤醒检查 |
 | `rt-loop` | virt 控制进程、定时输入进程和后台负载 |
+| `rt-policy` | [同核优先级继承、采样预算与 IRQ 路由](rt-policy.md)，双核 virt |
+| `rt-service` | [实验内核预算、跨核服务、锁和故障恢复](rt-service.md)，双核 virt |
 | `bbb-rt-gpio` | [专用实验台的 IRQ 闭环](rt-validation.md)，会改变 GPIO1 引脚方向 |
 | `imx6ul-native-shell` | i.MX6UL 无盘开发系统 |
 | `rpi4-native-shell` | Raspberry Pi 4 串口系统 |
 | `minimal` | 关闭可选产品包后的最小 Ned 系统 |
 | `smp-spawn-bench-ci` | 双核调度回归测试 |
 
-板型决定默认 shell 入口。产品配置与驱动配置保存在相同的板级 `.kconfig` 中。BBB 和 RPi4 的串口登录由 authd 验证。打包前将设备的凭据文件放入 `$BUILD_OUT/credentials/<板型>/board-shadow`（默认输出根为 `build`）。每行格式为 `user:salt_hex:hash_hex`，hash 为 SHA-256(salt 字节 + 密码字节)。构建会将哈希文件嵌入 ROM，未配置时镜像中的账号列表为空。i.MX6UL 的无盘开发入口显式开启开发账号。设置 `ENTRY=lvgl-demo` 等值可选择其他入口。
+完整列表见[产品清单](../../conf/products.json)。板型决定默认 shell 入口。产品配置与驱动配置保存在相同的板级 `.kconfig` 中。BBB 和 RPi4 的串口登录由 authd 验证。打包前将设备的凭据文件放入 `$BUILD_OUT/credentials/<板型>/board-shadow`（默认输出根为 `build`）。每行格式为 `user:salt_hex:hash_hex`，hash 为 SHA-256(salt 字节 + 密码字节)。构建会将哈希文件嵌入 ROM，未配置时镜像中的账号列表为空。i.MX6UL 的无盘开发入口显式开启开发账号。设置 `ENTRY=lvgl-demo` 等值可选择其他入口。
 
 ## modules.list 语法
 
