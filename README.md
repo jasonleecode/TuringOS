@@ -2,6 +2,8 @@
 
 基于 [Fiasco](https://l4re.org/) 微内核构建的操作系统。Fiasco 是一个 L4 家族的微内核，TuringOS 在其之上通过 L4Re 运行时环境提供驱动和应用程序支持。
 
+[系统架构与资源隔离](docs/architecture.md) · [启动配置](docs/boot-entry-config.md) · [实时验证](docs/rt-validation.md)
+
 <img width="731" height="837" alt="1770173627060" src="https://github.com/user-attachments/assets/edbfe07f-9838-4da2-aceb-39474c17de3c" />
 
 
@@ -23,7 +25,7 @@ turingos/
 │   ├── devkit/            #   应用模板、构建和开发盘工具
 │   ├── benchmark/         #   cyclictest / ipcbench / smp-spawn-bench
 │   └── ...                #   传感器、CAN、WebAssembly(wamr) 等
-├── conf/            # boards/、products.json、modules.list、Ned 和设备配置
+├── conf/            # 板型、产品清单、模块、资源域和 Ned 启动配置
 ├── docs/            # 设计文档与 todo
 ├── tools/           # 测试与 CI 脚本 (ci_smp_smoke.sh 等)
 ├── build.sh         # 构建脚本 (--board rpi4|bbb|virt|imx6ul)
@@ -102,6 +104,15 @@ tools/ci_build_smoke.sh
 日常开发可复用同一个输出目录。检查单包时执行 `./build.sh --board virt --pkg klog --compile-only`，它只构建 klog 及其依赖。准备启动测试时，执行 `./build.sh --board virt --pkg klog` 会重链受影响的程序并打包。完整构建支持 `JOBS=12 ./build.sh --board virt all`，也可使用 `make -j12 BOARD=virt O=build all`。内核版本时间默认取内核提交时间，发布构建可用 `SOURCE_DATE_EPOCH` 和 `KBUILD_BUILD_VERSION` 指定时间和编号。
 
 重复执行相同的构建命令时，构建器检查源码、工具、环境和输出目录记录，未变化时直接复用结果。`TURINGOS_FAST_BUILD=0` 可强制走完整 Make 依赖检查。独立实时验证入口为 `virt/rt-check`、`virt/rt-loop` 和实验台专用的 `bbb/bbb-rt-gpio`。使用 GPIO 镜像前请先读[实时验证与构建说明](docs/rt-validation.md)。
+
+在双核 virt 上，`control-demo` 复用开发系统的全部服务，在 CPU 1 上持续运行模拟控制链。Shell 和普通应用在 CPU 0 上运行。默认的 `native-shell` 不启动模拟任务。用以下命令构建并执行带网络、磁盘和计算负载的两次启动测试。
+
+```bash
+ENTRY=control-demo ./build.sh --board virt all
+python3 tools/ci_system_services.py --entry control-demo
+```
+
+交互运行可用 `./run_qemu_virt.sh --cfg control-demo --smp 2 --headless`。登录后输入 `run rtstat` 查看控制周期数与延迟。这里的测试使用虚拟机定时器，硬实时截止期需在目标板另行验证。
 
 为 BeagleBone Black 构建时加 `--board bbb`：
 

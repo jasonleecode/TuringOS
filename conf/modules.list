@@ -66,6 +66,7 @@ entry imx6ul-native-shell
 
 kernel fiasco -serial_esc
 roottask moe rom/imx6ul-native-shell.cfg
+module domains.lua
 module l4re
 module ned
 module imx6ul-native-shell.cfg
@@ -115,8 +116,8 @@ module[fname=ned] lua
 module demo.cfg
 module hello
 
-entry native-shell
-roottask moe rom/native-shell.cfg
+group virt-services
+module domains.lua
 module l4re
 module ned
 module native-shell.cfg
@@ -159,6 +160,16 @@ module cyclictest
 module ipcbench
 module smp-spawn-bench
 module exectest
+
+entry native-shell
+roottask moe rom/native-shell.cfg
+module-group virt-services
+
+entry control-demo
+moe control-demo.cfg
+module-group virt-services
+module rt-loop
+module rtstat
 
 entry uart-test
 roottask moe rom/uart-test.cfg
@@ -222,6 +233,7 @@ module lvgl-demo
 entry smp-spawn-bench
 kernel fiasco -serial_esc
 roottask moe rom/smp-spawn-bench.cfg
+module domains.lua
 module l4re
 module ned
 module smp-spawn-bench.cfg
@@ -231,6 +243,7 @@ module smp-spawn-bench
 entry smp-spawn-bench-ci
 kernel fiasco -serial_esc
 roottask moe rom/smp-spawn-bench-ci.cfg
+module domains.lua
 module l4re
 module ned
 module smp-spawn-bench-ci.cfg
@@ -248,6 +261,7 @@ module cyclictest
 
 entry bbb-native-shell
 moe bbb-native-shell.cfg
+module domains.lua
 module l4re
 module ned
 module io
@@ -260,6 +274,7 @@ module libreadline.so
 
 entry rpi4-native-shell
 moe rpi4-native-shell.cfg
+module domains.lua
 module l4re
 module ned
 module authd
@@ -281,12 +296,14 @@ module cyclictest
 
 entry rt-loop
 moe rt-loop.cfg
+module domains.lua
 module l4re
 module ned
 module rt-loop
 
 entry bbb-rt-gpio
 moe bbb-rt-gpio.cfg
+module domains.lua
 module l4re
 module ned
 module io

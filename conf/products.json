@@ -78,6 +78,14 @@
       "exectest"
     ]
   },
+  "control-demo": {
+    "profile": "dev",
+    "board": "virt",
+    "extends": "native-shell",
+    "packages": [
+      "benchmark/rt-loop"
+    ]
+  },
   "uart-test": {
     "profile": "bench",
     "board": "virt",

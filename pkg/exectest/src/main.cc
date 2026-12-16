@@ -58,6 +58,21 @@ static int pipe_bench()
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--pipe-bench")) return pipe_bench();
+    if (argc == 2 && !strcmp(argv[1], "--cpu-load")) {
+        auto env = L4Re::Env::env();
+        auto cpus = l4_sched_cpu_set(0, 0, ~0UL);
+        if (l4_error(env->scheduler()->info(nullptr, &cpus)) || cpus.map != 1
+            || env->get_cap<void>("control").is_valid()
+            || env->get_cap<void>("rt_status").is_valid())
+            return 1;
+        volatile unsigned value = 1;
+        auto end = l4_kip_clock_ns(l4re_kip()) + 2000000000ULL;
+        do {
+            for (unsigned i = 0; i < 1024; ++i) value = value * 1664525u + 1013904223u;
+        } while (l4_kip_clock_ns(l4re_kip()) < end);
+        puts("LOAD PASS cpu=0 duration_ms=2000");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--limits")) {
         auto env = L4Re::Env::env();
         auto cpus = l4_sched_cpu_set(0, 0, ~0UL);
@@ -84,7 +99,7 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && !strcmp(argv[1], "--caps")) {
         auto env = L4Re::Env::env();
-        for (auto name : {"netd", "data", "ext4", "tmp", "authd"})
+        for (auto name : {"netd", "data", "ext4", "tmp", "authd", "rt_status", "control"})
             printf("%s=%d ",name,env->get_cap<void>(name).is_valid());
         puts("");
         if (argc == 3) {

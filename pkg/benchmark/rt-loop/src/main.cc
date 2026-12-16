@@ -2,8 +2,10 @@
 #include "../../bench_runtime.h"
 #include "gpio.h"
 #include <l4/re/mem_alloc>
+#include <l4/re/rm>
 #include <l4/sys/rcv_endpoint.h>
 #include <l4/sys/thread.h>
+#include <l4/turingos/rt_status.h>
 #include <cstring>
 
 namespace {
@@ -12,28 +14,41 @@ constexpr unsigned Request = 1, Response = 2;
 constexpr unsigned Payload = 64 / sizeof(l4_umword_t);
 using Clock = unsigned long long;
 
-void prepare(unsigned priority)
+unsigned prepare(unsigned priority, bool dedicated = false)
 {
+  auto env = L4Re::Env::env();
   L4Re::Mem_alloc::Stats stats{};
-  if (Bench::online_cpus() != 1 || L4Re::Env::env()->mem_alloc()->info(stats)
+  auto allowed = Bench::online_cpus();
+  if (!allowed || (allowed & (allowed - 1)) || env->mem_alloc()->info(stats)
       || stats.quota != 2 * 1024 * 1024) Bench::fail("resource domain");
-  Bench::schedule(pthread_self(), priority, 0);
+  unsigned const cpu = __builtin_ctzl(allowed);
+  if (dedicated) {
+    auto outside = l4_sched_param(priority);
+    outside.affinity = l4_sched_cpu_set(0, 0, 1);
+    if (!cpu || l4_error(env->scheduler()->run_thread(env->main_thread(), outside)) != -L4_EINVAL
+        || env->get_cap<void>("netd").is_valid() || env->get_cap<void>("ext4").is_valid()
+        || env->get_cap<void>("spawnd").is_valid() || env->get_cap<void>("vbus").is_valid())
+      Bench::fail("control isolation");
+  }
+  Bench::schedule(pthread_self(), priority, cpu);
   volatile char stack[8192];
   for (unsigned i = 0; i < sizeof stack; i += 1024) stack[i] = 0;
   (void)stack[0];
+  return cpu;
 }
 
+// A zero count selects continuous operation on a dedicated application CPU.
 int controller(l4_cap_idx_t gate, unsigned count)
 {
-  prepare(81);
+  prepare(81, count == 0);
   auto u = l4_utcb();
   if (l4_error(l4_rcv_ep_bind_thread(gate, pthread_l4_cap(pthread_self()), 4)))
     Bench::fail("controller gate");
-  for (unsigned seq = 0; seq <= count; ++seq) {
+  for (unsigned seq = 0; ; ++seq) {
     l4_umword_t label;
     auto t = l4_timeout_from_us(seq <= 1 ? 15000000 : 2000000);
     auto tag = l4_ipc_wait(u, &label, l4_timeout(t, t));
-    if (l4_msgtag_has_error(tag) || tag.label() != Request ||
+    if (l4_msgtag_has_error(tag) || label != 4 || tag.label() != Request ||
         tag.words() != Payload || l4_utcb_mr_u(u)->mr[0] != seq)
       Bench::fail("control request");
     // Verify the whole request and return the commanded output state.
@@ -44,6 +59,7 @@ int controller(l4_cap_idx_t gate, unsigned count)
     if (l4_msgtag_has_error(l4_ipc_reply(L4_INVALID_CAP, u,
                              l4_msgtag(Response, 2, 0, 0), L4_IPC_BOTH_TIMEOUT_0)))
       Bench::fail("control reply");
+    if (count && seq == count) break;
   }
   return 0;
 }
@@ -62,13 +78,25 @@ bool call(l4_cap_idx_t gate, unsigned seq, Clock deadline_us)
          && mr[0] == seq && mr[1] == (seq & 1) && Bench::now_ns() <= deadline_us * 1000;
 }
 
-int run(l4_cap_idx_t gate, bool hardware)
+Rt_status::Page *status_page()
 {
-  prepare(80);
+  auto env = L4Re::Env::env();
+  auto ds = env->get_cap<L4Re::Dataspace>("rt_status");
+  using F = L4Re::Rm::F;
+  Rt_status::Page *page = nullptr;
+  if (!ds.is_valid() || env->rm()->attach(&page, L4_PAGESIZE,
+      F::Search_addr | F::RW | F::Eager_map, L4::Ipc::make_cap_rw(ds)))
+    Bench::fail("map status page");
+  return page;
+}
+
+int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
+{
+  unsigned const cpu = prepare(80, page != nullptr);
   Gpio gpio;
   if (!call(gate, 0, Bench::now_ns() / 1000 + 2000000)) Bench::fail("warmup");
-  unsigned const period = hardware ? 10000 : 50000;
-  unsigned const budget = hardware ? 2000 : 40000;
+  unsigned const period = hardware ? 10000 : Rt_status::Period_us;
+  unsigned const budget = hardware ? 2000 : Rt_status::Deadline_us;
   unsigned const count = hardware ? Gpio_samples : Timer_samples;
   if (hardware) {
     gpio.open();
@@ -77,12 +105,15 @@ int run(l4_cap_idx_t gate, bool hardware)
   }
 
   unsigned completed = 0, worst_seq = 0;
-  Clock worst = 0, total_rpc = 0, start = Bench::now_ns() / 1000;
+  Clock worst = 0, total_rpc = 0;
   l4_kernel_clock_t before = 0, after = 0;
   auto thread = pthread_l4_cap(pthread_self());
   bool stats = !l4_error(l4_thread_stats_time(thread, &before));
-  for (unsigned seq = 1; seq <= count; ++seq) {
-    Clock release = start + seq * period;
+  Rt_status::Sample status{};
+  status.cpu = cpu;
+  Clock release = Bench::now_ns() / 1000;
+  for (unsigned seq = 1; page || seq <= count; ++seq) {
+    release += period;
     if (hardware) {
       if (!gpio.receive(seq == 1 ? 10000000 : 100000)) break;
       release = Bench::now_ns() / 1000; // IRQ delivery, not the external edge
@@ -96,6 +127,21 @@ int run(l4_cap_idx_t gate, bool hardware)
     if (elapsed > worst) { worst = elapsed; worst_seq = seq; }
     if (elapsed > budget * 1000ULL) break;
     ++completed;
+    if (page) {
+      status.completed = completed;
+      status.last_ns = elapsed;
+      status.max_ns = worst;
+      status.sum_ns += elapsed;
+      status.updated_ns = finish;
+      page->publish(status);
+    }
+  }
+  // The continuous demo exits only on failure. Never replay a late action.
+  if (page) {
+    status.failed = 1;
+    status.updated_ns = Bench::now_ns();
+    page->publish(status);
+    Bench::fail("control deadline or RPC");
   }
   if (hardware) gpio.close(); // force low and release on any failure
   stats = stats && !l4_error(l4_thread_stats_time(thread, &after));
@@ -121,6 +167,8 @@ int main(int argc, char **argv)
   }
   if (argc != 2 || !gate.is_valid()) Bench::fail("control configuration");
   if (!strcmp(argv[1], "control")) return controller(gate.cap(), Timer_samples);
+  if (!strcmp(argv[1], "control-stream")) return controller(gate.cap(), 0);
+  if (!strcmp(argv[1], "timer-stream")) return run(gate.cap(), false, status_page());
   if (!strcmp(argv[1], "gpio-control")) return controller(gate.cap(), Gpio_samples);
   if (!strcmp(argv[1], "timer")) return run(gate.cap(), false);
   if (!strcmp(argv[1], "gpio")) return run(gate.cap(), true);

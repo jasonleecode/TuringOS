@@ -1,6 +1,9 @@
 PKGDIR ?= ..
 L4DIR ?= $(PKGDIR)/../../..
 TARGET = echo cat uname info clear svc app
+ifeq ($(CONFIG_PLATFORM_TYPE),arm_virt)
+TARGET += rtstat
+endif
 $(foreach name,$(TARGET),$(eval SRC_CC_$(name) = $(name).cc))
 SRC_CC_cat += ../server/src/devices.cc ../server/src/dev_rtc.cc
 REQUIRES_LIBS = task_io ext4_client libstdc++ l4util procfs devfs rtc rtc_libc_be mbedtls

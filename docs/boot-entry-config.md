@@ -8,6 +8,7 @@ TuringOS 使用 L4Re 的 `modules.list` 机制管理启动项。virt 的开发�
 |------|------|
 | `conf/products.json` | 产品名称、适用板型、场景和构建根包 |
 | `conf/modules.list` | 产品的模块顺序和引导参数 |
+| [`conf/domains.lua`](../conf/domains.lua) | 各板 Shell、应用装载器、驱动装载器和控制任务共用的资源配置 |
 | `conf/profiles/rt/` | 实时测试的 Ned 拓扑和专用设备表 |
 | `conf/examples/modules.list` | 需额外资源的上游示例，独立供 l4mk 使用 |
 | `conf/*.cfg` | Ned/Lua 启动脚本，描述进程拓扑和 capability 分配 |
@@ -19,6 +20,7 @@ TuringOS 使用 L4Re 的 `modules.list` 机制管理启动项。virt 的开发�
 | 入口 | 用途 |
 |------|------|
 | `native-shell` | QEMU virt 开发系统 |
+| `control-demo` | [双核 virt 同时运行控制任务与开发系统](architecture.md)，支持 `run rtstat` |
 | `bbb-native-shell` | BBB 串口系统，shell 仅获得认证和 RTC 服务 |
 | `rt-check` | virt 锁超时、池耗尽和周期唤醒检查 |
 | `rt-loop` | virt 控制进程、定时输入进程和后台负载 |
@@ -60,6 +62,12 @@ module[uncompress] vmlinuz          # 加载前解压
 module[fname=virt.dtb] dtb/x.dtb   # 重命名
 module[arch=arm64] binary           # 仅特定架构
 ```
+
+### 复用已有产品
+
+`control-demo` 与 `native-shell` 采用相同的 `dev` 构建配置。两者都引用 `module-group virt-services`。公共组须在引用前定义，组内只列普通 `module`。在 `products.json` 中，`control-demo` 通过 `"extends": "native-shell"` 继承构建根包，只额外声明 `benchmark/rt-loop`。检查器只允许同板型、同配置的一层继承，并检查基础模块是否完整。
+
+进程权限由 Ned 脚本分配。构建根包继承只影响编译依赖。两个入口通过不同启动参数选择 CPU 分配和状态页权限，复用同一个 `native-shell.cfg`。
 
 ## 添加新程序的流程
 

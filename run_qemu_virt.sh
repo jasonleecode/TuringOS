@@ -97,6 +97,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --cfg NAME            指定配置 (加载 bootstrap_NAME.elf)
                         常用配置:
                           native-shell      原生 Shell (默认)
+                          control-demo      实时控制与完整 Shell 服务共存 (至少 2 核)
                           lvgl-demo         图形演示
                           uart-test         virtio-serial Vcon 服务器 + 客户端 (需 --uart)
                           cyclictest        调度延迟基准测试
@@ -151,6 +152,10 @@ out="${BUILD_OUT:-$PROJ_ROOT/build}"
 if [[ -z $CFG_NAME ]]; then
     CFG_NAME=native-shell
     if grep -qs '^# CONFIG_PKG_NATIVE_SHELL is not set$' "$out/l4re_virt/.kconfig"; then CFG_NAME=minimal; fi
+fi
+if [[ $CFG_NAME == control-demo && $SMP_CPUS -lt 2 ]]; then
+    echo "control-demo requires CPU 0 and CPU 1. Use --smp 2 or more." >&2
+    exit 2
 fi
 IMAGE="$out/artifacts/virt/$CFG_NAME/bootstrap.elf"
 if [[ ! -f $IMAGE ]]; then echo "Warning: published image missing, using intermediate ELF" >&2; IMAGE="$out/l4re_virt/images/bootstrap_${CFG_NAME}.elf"; fi

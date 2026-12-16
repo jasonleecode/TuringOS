@@ -1,6 +1,6 @@
 # 实时路径、隔离和构建复测
 
-本页对应[架构评审](architecture-review-2026-12.md)中的 P0、P1。目标产物是独立的实验镜像。实体板、生产截止期和可接受的干扰范围尚待确认，当前数据不能建立硬实时保证。
+本页对应[架构评审](architecture-review-2026-12.md)中的 P0、P1。验证覆盖独立实验镜像以及[控制任务与普通应用共存的系统镜像](architecture.md)。实体板、生产截止期和可接受的干扰范围尚待确认，当前数据不能建立硬实时保证。
 
 ## 运行边界
 
@@ -19,9 +19,11 @@
 | virt 驱动加载器及其后代 | 0 | 30 | 4 MiB | 384 KiB |
 | 各板直接启动的 shell | 0 | 20 | 4 MiB | 256 KiB |
 | SMP 测试中的 spawnd 及其后代 | 0、1 | 20 | 12 MiB | 768 KiB |
-| 控制进程 | 0 | 81 | 2 MiB | 128 KiB |
-| 定时输入或 GPIO 进程 | 0 | 80 | 2 MiB | 128 KiB |
+| 独立实验的控制进程 | 0 | 81 | 2 MiB | 128 KiB |
+| 独立实验的定时输入或 GPIO 进程 | 0 | 80 | 2 MiB | 128 KiB |
 | virt 实时镜像后台负载 | 0 | 1 | 2 MiB | 128 KiB |
+| control-demo 控制进程 | 1 | 81 | 2 MiB | 128 KiB |
+| control-demo 定时输入进程 | 1 | 80 | 2 MiB | 128 KiB |
 
 内核、sigma0、Moe、Ned 和硬件镜像的 io 服务属于受信任的基础设施。BBB 的 io 独占 GPIO1 总线，输入输出进程只拿专用 vbus，控制进程没有 vbus。通用 BBB shell 不再接收 sigma0 或复合设备总线。
 
@@ -30,23 +32,37 @@
 ```sh
 export JOBS=12 BUILD_OUT="$(mktemp -d)"
 tools/ci_rt_host.sh
-for entry in rt-check rt-loop smp-spawn-bench-ci native-shell; do
+for entry in rt-check rt-loop smp-spawn-bench-ci native-shell control-demo; do
     ENTRY=$entry ./build.sh --board virt all || exit 1
 done
 python3 tools/ci_realtime.py
 tools/ci_smp_smoke.sh --image "$BUILD_OUT/artifacts/virt/smp-spawn-bench-ci/bootstrap.elf" -n 3
 python3 tools/ci_system_services.py
+python3 tools/ci_system_services.py --entry control-demo
 tools/ci_build_smoke.sh
 ```
 
-- `ci_rt_host.sh` 验证延迟回收、乱序、重复或越界完成、队列停顿、索引回绕、直方图以及模拟采集记录的验收逻辑。
+- `ci_rt_host.sh` 验证延迟回收、乱序、重复或越界完成、队列停顿、索引回绕、直方图、并发读取共享状态页以及模拟采集记录的验收逻辑。
 - `rt-check` 用非零墙钟偏移测试锁，覆盖超时、池耗尽、解锁后重新获取和不支持锁页的错误。周期测试在两核上各取 50 个样本，周期 50 ms，要求零漏周期、零超限。一般 `cyclictest` 的 `-M` 默认为零，`-b` 单独限制迟到微秒数，`-c` 指定轮转分配的首个 CPU。
 - `rt-loop` 在 CPU 0 上运行定时器和低优先级计算负载，通过独立 IPC gate 向另一进程发送 64 字节请求并检查序号、响应和输出值。只允许一个未完成请求，共 50 次，周期 50 ms。超时终止，不重发过期动作。
 - 两个 QEMU 检查采用 40 ms 的**虚拟机功能门槛**。调试中一次 20 ms 周期、15 ms 阈值的运行出现 17.531 ms 最大迟到。保留原 `cyclictest` 入口的 1 ms 压力配置，硬件截止期独立验收。
 - 系统服务测试使用临时磁盘和网络回显，检查 CPU 越界迁移、驻留内存与内核对象超额申请、进程授权及重启。另经 spawnd 的真实管道执行 512 轮 128 B 写入与读回，逐帧检查内容。默认要求吞吐至少 131072 B/s、最大单轮耗时至多 100 ms、客户线程 CPU 时间至多 500 ms。可通过 `PIPE_MIN_BPS`、`PIPE_MAX_NS`、`PIPE_MAX_CPU_US` 调整。线程时间受内核计时粒度影响，可能为零，不含服务端开销。
 - `ci_build_smoke.sh` 自建临时树，覆盖独立 procfs 和 cyclictest、冷构建、重复构建、删除产物、触碰静态库、板间隔离及 minimal。两个输出目录的一致性也可分别执行 `BUILD_OUT=... ./build.sh --board virt all` 后用 `cmp` 检查两个 `artifacts/virt/native-shell/bootstrap.elf`。
 
-### 本地复测记录
+### 双核共存复测（2026-12-16）
+
+空目录与增量构建的 `virt/control-demo` 逐字节一致，SHA-256 为 `2a995b6257ad97e9057d92eb59a88108b61feed26f7e4d9f649e7fea064045c5`。QEMU Cortex-A15 双核、48 MiB 下，控制进程与定时输入进程分别验证 CPU 限制，普通应用验证迁移到 CPU 1 被拒绝。仅获授权的观察程序能读取状态页，检查了只读权限和控制端点缺失。
+
+| 取样区间 | 完成周期 | 区间平均响应 | 本次启动截至区间末的最大响应 |
+|---|---:|---:|---:|
+| 登录后空闲 | 25 | 0.852 ms | 5.611 ms |
+| CPU 0 计算负载约 2 秒 | 44 | 0.712 ms | 5.611 ms |
+| 驱动重启、网络回显、存储和应用测试 | 126 | 1.162 ms | 6.776 ms |
+| 重启后的持久化和回滚检查 | 28 | 1.140 ms | 5.494 ms |
+
+各区间包含取样命令的启动时间，重启后重新累计。控制链超过 40 ms 门槛会停止并标记失败，本轮各次快照均为 `RUNNING`。一次测试不足以推断负载变化与延迟变化之间的因果关系。默认 `native-shell` 同样通过两次带盘启动。独立实时镜像的 100 个周期样本无漏周期和超限，控制测试完成 50 次请求。SMP 测试 3/3 轮通过。
+
+### 引入共存入口前的基线（2026-12-15）
 
 | 平台 | 已验证的范围 |
 |---|---|

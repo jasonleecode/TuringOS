@@ -21,18 +21,31 @@ def unique(items):
 def validate():
     products = json.loads((CONF / "products.json").read_text(), object_pairs_hook=unique)
     entries = {}
+    groups = {}
+    in_group = False
     for line in (CONF / "modules.list").read_text().splitlines():
         fields = line.split("#", 1)[0].split()
         if not fields:
             continue
         op, *args = fields
-        if op == "entry":
+        if op in {"entry", "group"}:
             name, = args
-            if name in entries:
-                raise ValueError(f"duplicate entry {name}")
+            if name in entries or name in groups:
+                raise ValueError(f"duplicate {op} {name}")
             modules = set()
             refs = set()
-            entries[name] = modules, refs
+            in_group = op == "group"
+            if in_group:
+                groups[name] = modules
+            else:
+                entries[name] = modules, refs
+        elif in_group and op != "module":
+            raise ValueError(f"{name} only supports literal modules")
+        elif op == "module-group":
+            group, = args
+            if not groups.get(group) or modules & groups[group]:
+                raise ValueError(f"{name} invalid or overlapping group {group}")
+            modules.update(groups[group])
         elif op == "moe" or op == "module" or op.startswith("module["):
             alias = re.fullmatch(r"module\[fname=([^\]]+)\]", op)
             module = alias[1] if alias else args[0]
@@ -52,8 +65,20 @@ def validate():
                 "dev", "bench", "minimal", "rt"}:
             raise ValueError(f"invalid board or profile for {name}")
         roots = product["packages"]
-        if not roots or not isinstance(roots, list) or len(set(roots)) != len(roots):
+        if not roots or not isinstance(roots, list):
             raise ValueError(f"invalid package list for {name}")
+        if "extends" in product:
+            parent = product["extends"]
+            base = products[parent]
+            if ("extends" in base or base["board"] != product["board"]
+                    or base["profile"] != product["profile"]):
+                raise ValueError(f"{name} incompatible base product")
+            missing = entries[parent][0] - entries[name][0]
+            if missing:
+                raise ValueError(f"{name} omits base modules {missing}")
+            roots = product["packages"] = base["packages"] + roots
+        if len(set(roots)) != len(roots):
+            raise ValueError(f"duplicate package for {name}")
         for root in roots:
             if not re.fullmatch(r"[a-zA-Z0-9_+.-]+(/[a-zA-Z0-9_+.-]+)*", root) or ".." in root:
                 raise ValueError(f"invalid package {root}")
@@ -63,20 +88,20 @@ def validate():
                 raise ValueError(f"{name} missing Control for {root}")
         modules, refs = entries[name]
         for module in modules:
-            if module.endswith((".io", ".cfg")):
+            if module.endswith((".io", ".cfg", ".lua")):
                 paths = [CONF / module, CONF / "profiles/rt" / module,
                          ROOT / "l4mk/conf/examples" / module]
                 files = [p for p in paths if p.is_file()]
                 if not files:
                     raise ValueError(f"{name} missing {module}")
-                if module.endswith(".cfg"):
+                if module.endswith((".cfg", ".lua")):
                     for line in files[0].read_text().splitlines():
                         if not line.lstrip().startswith("--"):
                             refs.update(re.findall(r"\brom/([\w.-]+)", line))
         if refs - modules:
             raise ValueError(f"{name} missing ROM modules {refs - modules}")
         if product["profile"] == "rt" and (modules - {
-                "l4re", "ned", "rt-loop", f"{name}.cfg", "io", "bbb-rt-gpio.io"}):
+                "l4re", "ned", "rt-loop", "domains.lua", f"{name}.cfg", "io", "bbb-rt-gpio.io"}):
             raise ValueError(f"{name} unexpected RT module")
     return products
 
