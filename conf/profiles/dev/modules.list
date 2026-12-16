@@ -1,0 +1,89 @@
+entry imx6ul-native-shell
+
+kernel fiasco -serial_esc
+roottask moe rom/imx6ul-native-shell.cfg
+module domains.lua
+module l4re
+module ned
+module imx6ul-native-shell.cfg
+module authd
+module native_shell
+module libreadline.so
+
+group virt-services
+module domains.lua
+module l4re
+module ned
+module native-shell.cfg
+module virt-full.io
+module io
+module rtc
+module virtio-block-driver
+module netd
+module netcat
+module ifconfig
+module dhcp
+module ping
+module nslookup
+module udpecho
+module tcpecho
+module mqtt
+module telnetd
+module ext4fs
+module authd
+module syslogd
+module spawnd
+module devmgr
+module ds18b20-server
+module tef6686hn-server
+module fb-drv
+module lvgl-demo
+module lvgl-desktop
+module echo
+module cat
+module info
+module clear
+module uname
+module svc
+module app
+module wasm-run
+module native_shell
+module libreadline.so
+module hello
+module cyclictest
+module ipcbench
+module smp-spawn-bench
+module exectest
+
+entry native-shell
+roottask moe rom/native-shell.cfg
+module-group virt-services
+
+entry control-demo
+moe control-demo.cfg
+module-group virt-services
+module rt-loop
+module rtstat
+
+entry bbb-native-shell
+moe bbb-native-shell.cfg
+module domains.lua
+module l4re
+module ned
+module io
+module bbb-hw.io
+module rtc
+module authd
+module board-shadow
+module native_shell
+module libreadline.so
+
+entry rpi4-native-shell
+moe rpi4-native-shell.cfg
+module domains.lua
+module l4re
+module ned
+module authd
+module board-shadow
+module native_shell
+module libreadline.so

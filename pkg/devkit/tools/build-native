@@ -9,7 +9,7 @@ if [[ $# != 1 || ! -f $1/Makefile ]]; then
     exit 2
 fi
 case "$board" in virt|rpi4|bbb|imx6ul) ;; *) echo "unknown board: $board" >&2; exit 2;; esac
-source "$root/conf/boards/$board.conf"
+source "$root/conf/boards/$board/board.conf"
 base="${BUILD_OUT:-$root/build}/l4re_$BUILD_KEY"
 if [[ ! -f $base/.config.all || ! -f $root/l4mk/pkg/devkit/posix/app.mk ]]; then
     echo "Prepare the SDK first: ./build.sh --board $board --pkg devkit/app --compile-only" >&2

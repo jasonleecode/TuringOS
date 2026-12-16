@@ -1,0 +1,8 @@
+# GNU make resolves "make -C" through the links in l4mk/pkg. Restore the
+# stable package prefix for all recursive makes, including standalone builds.
+_layer := $(firstword $(subst /, ,$(_REL)))
+ifneq ($(filter runtime/clients runtime/clients/%,$(_REL)),)
+  _REL := $(patsubst runtime/clients%,runtime%,$(_REL))
+else ifneq ($(filter apps drivers runtime services,$(_layer)),)
+  _REL := $(patsubst $(_layer)/%,%,$(_REL))
+endif

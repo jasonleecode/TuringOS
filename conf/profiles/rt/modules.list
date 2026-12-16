@@ -1,0 +1,15 @@
+entry rt-loop
+moe rt-loop.cfg
+module domains.lua
+module l4re
+module ned
+module rt-loop
+
+entry bbb-rt-gpio
+moe bbb-rt-gpio.cfg
+module domains.lua
+module l4re
+module ned
+module io
+module bbb-rt-gpio.io
+module rt-loop

@@ -1,0 +1,4 @@
+entry minimal
+moe minimal.cfg
+module l4re
+module ned

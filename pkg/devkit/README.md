@@ -47,7 +47,7 @@ pkg/devkit/tools/build-native --board virt ../my-turing-app
 
 ## WASM
 
-`build-wasm` 编译单个 freestanding C 源文件并导出 `main`。示例用 `env.puts` 输出文本，通过 `main(int argc, char **argv)` 接收参数。系统通过 WAMR 的 `wasm-run` 运行模块，提供内置导入，当前配置未启用 WASI。制盘时给 WASM 省略权限参数。[示例源码](app/hello_wasm.c) · [运行器](../wamr/runner/main.c)
+`build-wasm` 编译单个 freestanding C 源文件并导出 `main`。示例用 `env.puts` 输出文本，通过 `main(int argc, char **argv)` 接收参数。系统通过 WAMR 的 `wasm-run` 运行模块，提供内置导入，当前配置未启用 WASI。制盘时给 WASM 省略权限参数。[示例源码](app/hello_wasm.c) · [运行器](../runtime/wamr/runner/main.c)
 
 ## LVGL 图形应用
 
@@ -58,4 +58,4 @@ ENTRY=devkit-lvgl ./build.sh --board virt all
 ./run_qemu_virt.sh --cfg devkit-lvgl --no-net --no-disk
 ```
 
-开发自己的界面时，在 `frameworks/hello_lvgl.cc` 的 `create_ui` 中创建控件，`lv_port_run` 负责初始化显示、刷新和事件循环。当前 `app install` 提供的权限为 `net`、`data`、`tmp`，需要显示的应用由启动配置显式分配 `fb`。[LVGL 示例](frameworks/hello_lvgl.cc) · [图形启动配置](../../conf/devkit-lvgl.cfg)
+开发自己的界面时，在 `frameworks/hello_lvgl.cc` 的 `create_ui` 中创建控件，`lv_port_run` 负责初始化显示、刷新和事件循环。当前 `app install` 提供的权限为 `net`、`data`、`tmp`，需要显示的应用由启动配置显式分配 `fb`。[LVGL 示例](frameworks/hello_lvgl.cc) · [图形启动配置](../../conf/profiles/bench/devkit-lvgl.cfg)

@@ -26,6 +26,18 @@ public:
   unsigned peak() const { return high_water; }
   unsigned active() const { return used; }
 
+  // Roll back precisely the unacknowledged Open. Replaying Read or Close
+  // could repeat an operation whose side effects have already occurred.
+  template<typename Read, typename Reply>
+  int serve(unsigned sender, unsigned word, Read read, Reply reply)
+  {
+    int value = dispatch(sender, word, read);
+    int rc = reply(value);
+    if (rc && word == command(Io::Open) && value > 0)
+      dispatch(sender, command(Io::Close, value), read);
+    return rc;
+  }
+
   template<typename Read>
   int dispatch(unsigned sender, unsigned word, Read read)
   {

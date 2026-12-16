@@ -1,0 +1,98 @@
+# 启动配置参考
+
+TuringOS 使用 L4Re 的 `modules.list` 机制管理启动项。virt 的开发配置默认启动 `native-shell`。
+
+## 文件位置
+
+| 文件 | 作用 |
+|------|------|
+| `conf/products.json` | 产品名称、适用板型、场景和构建根包 |
+| `conf/modules.list` | 公共启动参数和各场景模块清单的 include 入口 |
+| [`conf/profiles/domains.lua`](../../conf/profiles/domains.lua) | 各板 Shell、应用装载器、驱动装载器和控制任务共用的资源配置 |
+| `conf/profiles/rt/` | 独立实时产品的模块清单和 Ned 拓扑 |
+| `conf/examples/modules.list` | 需额外资源的上游示例，独立供 l4mk 使用 |
+| `conf/profiles/<profile>/*.cfg` | Ned/Lua 启动脚本，描述进程拓扑和 capability 分配 |
+| `conf/boards/<board>/board.conf` | 板型、内核模板、L4Re 平台和 shell 入口 |
+| `pkg/turingos-interfaces/include/` | 独立导出的用户态 IPC 协议头 |
+
+## 当前启动项
+
+| 入口 | 用途 |
+|------|------|
+| `native-shell` | QEMU virt 开发系统 |
+| `control-demo` | [双核 virt 同时运行控制任务与开发系统](architecture.md)，支持 `run rtstat` |
+| `bbb-native-shell` | BBB 串口系统，shell 仅获得认证和 RTC 服务 |
+| `rt-check` | virt 锁超时、池耗尽和周期唤醒检查 |
+| `rt-loop` | virt 控制进程、定时输入进程和后台负载 |
+| `bbb-rt-gpio` | [专用实验台的 IRQ 闭环](rt-validation.md)，会改变 GPIO1 引脚方向 |
+| `imx6ul-native-shell` | i.MX6UL 无盘开发系统 |
+| `rpi4-native-shell` | Raspberry Pi 4 串口系统 |
+| `minimal` | 关闭可选产品包后的最小 Ned 系统 |
+| `smp-spawn-bench-ci` | 双核调度回归测试 |
+
+板型决定默认 shell 入口。产品配置与驱动配置保存在相同的板级 `.kconfig` 中。BBB 和 RPi4 的串口登录由 authd 验证。打包前将设备的凭据文件放入 `$BUILD_OUT/credentials/<板型>/board-shadow`（默认输出根为 `build`）。每行格式为 `user:salt_hex:hash_hex`，hash 为 SHA-256(salt 字节 + 密码字节)。构建会将哈希文件嵌入 ROM，未配置时镜像中的账号列表为空。i.MX6UL 的无盘开发入口显式开启开发账号。设置 `ENTRY=lvgl-demo` 等值可选择其他入口。
+
+## modules.list 语法
+
+```
+default-entry <名称>          # 默认构建的入口
+
+entry <名称>
+roottask moe --init=rom/<程序>   # 直接启动单个程序
+module l4re
+module <程序>
+```
+
+或使用 Ned 脚本启动多进程：
+
+```
+entry <名称>
+roottask moe rom/<脚本>.cfg
+module l4re
+module ned
+module <脚本>.cfg
+module <程序1>
+module <程序2>
+```
+
+### 模块选项
+
+```
+module[uncompress] vmlinuz          # 加载前解压
+module[fname=virt.dtb] dtb/x.dtb   # 重命名
+module[arch=arm64] binary           # 仅特定架构
+```
+
+### 复用已有产品
+
+`control-demo` 与 `native-shell` 采用相同的 `dev` 构建配置。两者都引用 `module-group virt-services`。公共组须在引用前定义，组内只列普通 `module`。在 `products.json` 中，`control-demo` 通过 `"extends": "native-shell"` 继承构建根包，只额外声明 `benchmark/rt-loop`。检查器只允许同板型、同配置的一层继承，并检查基础模块是否完整。
+
+进程权限由 Ned 脚本分配。构建根包继承只影响编译依赖。两个入口通过不同启动参数选择 CPU 分配和状态页权限，复用同一个 `native-shell.cfg`。
+
+## 添加新程序的流程
+
+1. 在 `pkg/` 中声明包及其 `Control` 依赖。跨服务的协议头由 `turingos-interfaces` 导出。
+2. 在 `conf/profiles/<profile>/modules.list` 的入口内添加 `module <二进制名>`，并将提供该二进制的包路径加入 `conf/products.json` 里对应的 `packages` 数组。L4Re 自动补齐传递依赖。
+3. 如需在开机时启动服务，在对应 `.cfg` 中分配 capability 并启动。
+4. 使用 `python3 tools/build/products.py` 检查板型、根包、模块重复和脚本中的字面量 ROM 引用。可选 Kconfig 包只添加到 dev 构建。自己拼接的 Lua 路径和运行时请求仍需启动验证。
+5. 使用 `ENTRY=<入口> ./build.sh --board <板型> all` 构建。SMP 冒烟脚本默认使用临时空目录构建专用入口；已有镜像可用 `--image <路径>` 显式测试。
+
+## Ned 启动脚本示例
+
+多驱动场景（`conf/profiles/dev/my-system.cfg`）：
+
+```lua
+local L4 = require("L4");
+
+local svc_ch = L4.default_loader:new_channel();
+
+L4.default_loader:start({
+  caps = { svc = svc_ch:svr(), icu = L4.Env.icu, io = L4.Env.io },
+  log  = { "DRV", "green" }
+}, "rom/my_driver");
+
+L4.default_loader:start({
+  caps = { svc = svc_ch },
+  log  = { "APP", "cyan" }
+}, "rom/my_app");
+```

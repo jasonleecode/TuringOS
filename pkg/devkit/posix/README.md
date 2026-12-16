@@ -11,4 +11,4 @@
 
 省略可选权限时，应用仍可通过标准输出写日志或把结果交给管道。需要直接创建文件时，使用已挂载的应用目录，例如 `/data/message`。当前 socket 适配器没有提供 UDP 或服务端的 `listen` / `accept`。WASM 模块可用的接口由 WAMR 的导入表决定。
 
-[管道与标准流](../../runtime/task-io/pipe.cc) · [TCP 适配器](../../runtime/task-io/socket.cc) · [应用权限处理](../../native_shell/tools/app.cc)
+[管道与标准流](../../runtime/clients/task-io/pipe.cc) · [TCP 适配器](../../runtime/clients/task-io/socket.cc) · [应用权限处理](../../apps/native_shell/tools/app.cc)

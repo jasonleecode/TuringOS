@@ -1,0 +1,155 @@
+entry hello
+roottask moe --init=rom/hello
+module l4re
+module hello
+
+entry hello-cfg
+kernel fiasco -serial_esc
+roottask moe rom/hello.cfg
+module l4re
+module ned
+module hello.cfg
+module hello
+
+entry hello-2
+kernel fiasco -serial_esc
+roottask moe rom/hello-2.cfg
+module l4re
+module ned
+module hello-2.cfg
+module hello
+
+entry ipcbench
+kernel fiasco -serial_esc
+roottask moe rom/ipcbench.cfg
+module l4re
+module ned
+module ipcbench.cfg
+module ipcbench
+
+# TuringOS 自定义入口
+
+entry fiasco-base-test
+roottask moe --init=rom/hello
+module l4re
+module hello
+
+entry demo
+roottask moe rom/demo.cfg
+module l4re
+module[fname=ned] lua
+module demo.cfg
+module hello
+
+entry uart-test
+roottask moe rom/uart-test.cfg
+module l4re
+module ned
+module uart-test.cfg
+module virt-serial.io
+module io
+module virtio-serial
+module uart-test
+
+entry devkit-lvgl
+roottask moe rom/devkit-lvgl.cfg
+module l4re
+module ned
+module devkit-lvgl.cfg
+module fb-drv
+module sdk-lvgl
+
+entry fb-test
+roottask moe rom/fb-test.cfg
+module l4re
+module ned
+module fb-test.cfg
+module fb-test
+
+entry fb-drv
+roottask moe rom/fb-drv.cfg
+module l4re
+module ned
+module fb-drv.cfg
+module fb-drv
+module fb-test
+
+entry wamr
+roottask moe rom/wamr.cfg
+module l4re
+module ned
+module wamr.cfg
+module wamr-example
+
+entry smp-test
+roottask moe rom/smp-test.cfg
+module l4re
+module ned
+module smp-test.cfg
+module smp-test
+
+entry lvgl-demo
+roottask moe rom/lvgl-demo.cfg
+module l4re
+module ned
+module lvgl-demo.cfg
+module virt-full.io
+module io
+module fb-drv
+module lvgl-demo
+
+entry smp-spawn-bench
+kernel fiasco -serial_esc
+roottask moe rom/smp-spawn-bench.cfg
+module domains.lua
+module l4re
+module ned
+module smp-spawn-bench.cfg
+module spawnd
+module smp-spawn-bench
+
+entry smp-spawn-bench-ci
+kernel fiasco -serial_esc
+roottask moe rom/smp-spawn-bench-ci.cfg
+module domains.lua
+module l4re
+module ned
+module smp-spawn-bench-ci.cfg
+module spawnd
+module smp-spawn-bench
+
+entry cyclictest
+kernel fiasco -serial_esc
+roottask moe rom/cyclictest.cfg
+module l4re
+module ned
+module cyclictest.cfg
+module cyclictest
+
+entry rt-check
+moe rt-check.cfg
+module l4re
+module ned
+module rt-check
+module cyclictest
+
+entry rt-policy
+moe rt-policy.cfg
+module domains.lua
+module l4re
+module ned
+module io
+module rt-irq.io
+module rtmgr
+module rt-policy
+
+entry rt-service
+moe rt-service.cfg
+module domains.lua
+module l4re
+module ned
+module io
+module rt-irq.io
+module rtmgr
+module rt-policy
+module rt-service

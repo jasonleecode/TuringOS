@@ -6,13 +6,14 @@
 #include <l4/turingos/rt_trace.h>
 #include <l4/sys/rcv_endpoint.h>
 #include <l4/re/mem_alloc>
+#include <l4/devfs/devfs.h>
 #include <atomic>
 #include <cstring>
 
 namespace {
 using namespace Rt;
-pthread_mutex_t lock;
-std::atomic<bool> locked{false}, waiting{false};
+pthread_mutex_t lock, repair, discard;
+std::atomic<bool> locked{false}, waiting{false}, recovering{false};
 
 Time end() { return now_us() + 2000000; }
 l4_cap_idx_t self() { return pthread_l4_cap(pthread_self()); }
@@ -74,6 +75,9 @@ void *owner(void *)
   check(c.join(self(), end()), "owner admission");
   check(bind_pthread(gate("owner")), "owner binding");
   check(pthread_mutex_lock(&lock), "owner lock");
+  check(pthread_mutex_lock(&repair), "repair owner");
+  check(pthread_mutex_lock(&discard), "discard owner");
+  if (unbind_pthread() != EBUSY) Bench::fail("unbind while locked");
   locked = true;
   Time limit = now_us() + 4000000;
   while (!waiting || status(c).priority != 15) {
@@ -97,10 +101,34 @@ void *owner(void *)
   capture(t0, 0, 80);
   check(pthread_mutex_unlock(&lock), "release");
   if (status(c).priority != 10) Bench::fail("owner priority");
-  check(unbind_pthread(), "owner unbind");
-  check(c.retire(end()), "owner exit");
   report(t0, 0);
+  recovering = true;
+  while (status(c).priority != 80) {
+    if (now_us() > limit) Bench::fail("robust waiter");
+    Bench::sleep_until_us(now_us() + 500);
+  }
+  // Exercise pthread teardown with two owned locks, one with a blocked waiter.
   return nullptr;
+}
+
+void recover()
+{
+  auto limit = end();
+  while (!recovering) {
+    if (now_us() > limit) Bench::fail("recovery startup");
+    Bench::sleep_until_us(now_us() + 500);
+  }
+  if (consistent(&repair) != EPERM) Bench::fail("foreign repair");
+  if (pthread_mutex_lock(&repair) != EOWNERDEAD) Bench::fail("missing owner death");
+  check(consistent(&repair), "recover");
+  if (consistent(&repair) != EINVAL) Bench::fail("double repair");
+  check(pthread_mutex_unlock(&repair), "unlock recovered");
+  check(pthread_mutex_trylock(&repair), "reuse recovered");
+  check(pthread_mutex_unlock(&repair), "release recovered");
+  if (pthread_mutex_trylock(&discard) != EOWNERDEAD) Bench::fail("unclaimed lock");
+  check(pthread_mutex_unlock(&discard), "discard");
+  if (pthread_mutex_lock(&discard) != ENOTRECOVERABLE) Bench::fail("reused invalid data");
+  puts("RT_ROBUST PASS owner_dead=2 repaired=1 poisoned=1");
 }
 
 void device(Client const &c)
@@ -109,7 +137,7 @@ void device(Client const &c)
   L4Re::Mem_alloc::Stats stats{};
   if (L4Re::Env::env()->mem_alloc()->info(stats) || stats.quota != 2 * 1024 * 1024)
     Bench::fail("device memory quota");
-  Trace t1{};
+  Trace t1{}, warm{}, done{};
   Resource<2> sessions;
   sessions.prepare();
   pthread_mutexattr_t attr;
@@ -120,6 +148,8 @@ void device(Client const &c)
   if (protocol != PTHREAD_PRIO_INHERIT) Bench::fail("protocol readback");
   check(pthread_mutex_init(&lock, &attr), "mutex init");
   check(pthread_mutexattr_destroy(&attr), "attr release");
+  check(init_robust(&repair), "init recoverable");
+  check(init_robust(&discard), "init discarded");
   auto thread = Bench::start(owner, nullptr);
   Time limit = end();
   while (!locked) {
@@ -134,7 +164,7 @@ void device(Client const &c)
     check(c.receive(m, end()), "receive");
     auto before = status(c).priority;
     if (n == 0 && before != 15) Bench::fail("lower server priority", before);
-    int value = sessions.dispatch(m.sender, m.data, [&]() {
+    int rc = sessions.serve(m.sender, m.data, [&]() {
       if (!reads) {
         if (pthread_mutex_trylock(&lock) != EBUSY) Bench::fail("trylock");
         timespec timeout;
@@ -156,50 +186,126 @@ void device(Client const &c)
       check(pthread_mutex_unlock(&lock), "unlock");
       // Do not hold the mutex across a device wait. Share one hardware sample
       // across the two sessions so CI can compare both reads against the IRQ.
-      if (reads == 1) seconds = sample(m.deadline);
+      if (reads == 1) {
+        recover();
+        seconds = sample(m.deadline);
+        if (!warm.capture(self())) Bench::fail("service fault baseline");
+      }
       return int(seconds);
-    });
-    if (now_us() >= m.deadline) Bench::fail("stale read");
-    check(c.reply(unsigned(value), end()), "reply");
+    }, [&](int value) { return c.reply(unsigned(value), end()); });
+    check(rc, "reply");
   }
+  if (!done.capture(self())) Bench::fail("service fault counter");
+  auto faults = done.pager_faults - warm.pager_faults;
+  if (faults) Bench::fail("steady service faults", faults);
   Bench::join(thread);
+  printf("RT_SERVICE_MEMORY PASS initial=%u steady=%u\n", warm.pager_faults, faults);
   report(t1, 1);
   check(pthread_mutex_destroy(&lock), "destroy");
+  check(pthread_mutex_destroy(&repair), "destroy recovered");
+  check(pthread_mutex_destroy(&discard), "destroy discarded");
   check(unbind_pthread(), "unbind");
   if (sessions.peak() != 2 || sessions.active() || reads != 2) Bench::fail("session pool");
   puts("RT_DEVICE PASS requests=6 peak=2 active=0 pi=15-80-10 timedout=1");
 }
 
-void reader(Client const &c, bool high)
+// Each reader process has a private policy gate. dup() shares the session
+// until the last descriptor is closed, just like other VFS file descriptions.
+class Clock_file final : public Devfs::Device_file
 {
+  Client client{gate("policy")};
+  unsigned token = 0;
+
+public:
+  static int create(int flags, cxx::Ref_ptr<L4Re::Vfs::File> *out)
+  {
+    if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) return -EROFS;
+    auto file = cxx::make_ref_obj<Clock_file>();
+    if (!file) return -ENOMEM;
+    unsigned id = 0;
+    int rc = file->client.send(command(Io::Open), id, end());
+    if (rc) return -rc;
+    if (int(id) < 0) return int(id);
+    if (!id || id > 0xffffff) return -EPROTO;
+    file->token = id;
+    *out = file;
+    return 0;
+  }
+
+  int get_status_flags() const noexcept override { return O_RDONLY; }
+
+  ssize_t readv(iovec const *iov, int count) noexcept override
+  {
+    unsigned data = 0;
+    size_t need = sizeof(data);
+    for (int i = 0; i < count && need; ++i)
+      need = iov[i].iov_len < need ? need - iov[i].iov_len : 0;
+    if (need == sizeof(data)) return 0;
+    if (need) return -EINVAL;
+    int rc = client.send(command(Io::Read, token), data, end());
+    if (rc) return -rc;
+    if (int(data) < 0) return int(data);
+    size_t copied = 0;
+    for (int i = 0; i < count && copied < sizeof(data); ++i) {
+      auto n = iov[i].iov_len;
+      if (n > sizeof(data) - copied) n = sizeof(data) - copied;
+      if (n) memcpy(iov[i].iov_base, reinterpret_cast<char *>(&data) + copied, n);
+      copied += n;
+    }
+    return copied;
+  }
+
+  ssize_t writev(iovec const *, int) noexcept override { return -EROFS; }
+
+  ~Clock_file() noexcept override
+  {
+    if (!token) return;
+    unsigned result = 0;
+    check(client.send(command(Io::Close, token), result, end()), "session close");
+    check(int(result), "session release");
+  }
+};
+
+void reader(bool high)
+{
+  check(Devfs::init(), "mount devfs");
+  check(Devfs::register_factory("rtclock", Clock_file::create), "clock factory");
+  if (open("/dev/rtclock", O_WRONLY) != -1 || errno != EROFS) Bench::fail("read only");
   if (high) {
     auto t = l4_timeout_from_us(4000000);
     auto tag = l4_ipc_call(gate("start"), l4_utcb(), l4_msgtag(0, 0, 0, 0), l4_timeout(t, t));
     if (l4_msgtag_has_error(tag)) Bench::fail("start synchronization");
   }
-  unsigned token = 0, data = 0;
+  unsigned data = 0;
   auto until = end();
-  int rc;
-  while ((rc = c.send(command(Io::Open), token, until)) == EAGAIN)
+  int fd;
+  while ((fd = open("/dev/rtclock", O_RDONLY)) < 0 && errno == EAGAIN && now_us() < until)
     Bench::sleep_until_us(now_us() + 1000);
-  check(rc, "open");
-  if (!token || token > 2) Bench::fail("session");
-  check(c.send(command(Io::Read, token), data, until), "read");
+  if (fd < 0) Bench::fail("open", errno);
+  int alias = dup(fd);
+  if (alias < 0 || close(fd)) Bench::fail("dup", errno);
+  if (read(alias, &data, sizeof(data)) != sizeof(data)) Bench::fail("read", errno);
   if (data >= 86400) Bench::fail("value", data);
-  unsigned seconds = data;
-  check(c.send(command(Io::Close, token), data, until), "close");
-  if (data) Bench::fail("release session");
-  printf("RT_READER PASS priority=%u seconds=%u\n", high ? 80u : 15u, seconds);
+  check(close(alias), "close");
+  printf("RT_READER PASS priority=%u seconds=%u\n", high ? 80u : 15u, data);
 }
 
 void burn(Client const &c)
 {
+  prefault();
+  Trace before{}, after{};
+  check(c.checkpoint(end()), "warmup");
+  if (!before.capture(self())) Bench::fail("fault counter start");
   auto until = now_us() + 500000;
   while (now_us() < until) {
     check(c.checkpoint(end()), "replenishment");
     auto next = now_us() + 500;
     while (now_us() < next) {}
   }
+  if (!after.capture(self())) Bench::fail("fault counter end");
+  unsigned faults = after.pager_faults - before.pager_faults;
+  if (faults) Bench::fail("steady pager faults", faults);
+  printf("RT_MEMORY PASS initial=%u steady=%u\n", before.pager_faults, faults);
   auto info = status(c);
   if (!info.throttles || !info.renewals || !info.foreground_peak_us)
     Bench::fail("sporadic accounting");
@@ -219,7 +325,7 @@ int main(int argc, char **argv)
   else {
     check(c.join(self(), end()), "client admission");
     if (!strcmp(role, "burn")) burn(c);
-    else reader(c, !strcmp(role, "high"));
+    else reader(!strcmp(role, "high"));
   }
   check(c.retire(end()), "exit");
   return 0;

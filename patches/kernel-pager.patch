@@ -1,0 +1,50 @@
+--- a/src/kern/context.cpp
++++ b/src/kern/context.cpp
+@@ -321,6 +321,7 @@
+ #ifdef CONFIG_TURINGOS_RT
+   // Private per-thread buffer. Never expose kernel pointers or partner IDs.
+   Unsigned32 _rt_seq = 0;
++  Unsigned32 _rt_pager_faults = 0;
+   Unsigned32 _rt_log[8][2] = {};
+   void rt_event(unsigned type, Unsigned64 us)
+   {
+--- a/src/kern/thread-pagefault.cpp
++++ b/src/kern/thread-pagefault.cpp
+@@ -35,6 +35,9 @@
+         }
+
+       // user mode page fault -- send pager request
++#ifdef CONFIG_TURINGOS_RT
++      ++_rt_pager_faults;
++#endif
+       if (handle_page_fault_pager(_pager, pfa, pf_info,
+                                   L4_msg_tag::Label_page_fault))
+         return 1;
+--- a/src/kern/thread_object.cpp
++++ b/src/kern/thread_object.cpp
+@@ -723,18 +723,22 @@
+ {
+ #ifdef CONFIG_TURINGOS_RT
+   // A two-word self query is distinct from the public one-word CPU clock.
+-  if (tag.words() == 2 && utcb->values[1] == 0x52545431)
++  if (tag.words() == 2 && (utcb->values[1] == 0x52545431 || utcb->values[1] == 0x52545432))
+     {
+       if (this != current())
+         return commit_result(-L4_err::EPerm);
+-      out->values[0] = 0x52545431;
++      Mword cookie = utcb->values[1];
++      out->values[0] = cookie;
+       out->values[1] = _rt_seq;
+       for (unsigned i = 0; i < 8; ++i)
+         {
+           out->values[2 + 2*i] = _rt_log[i][0];
+           out->values[3 + 2*i] = _rt_log[i][1];
+         }
+-      return commit_result(0, 18);
++      if (cookie == 0x52545431)
++        return commit_result(0, 18);
++      out->values[18] = _rt_pager_faults;
++      return commit_result(0, 19);
+     }
+ #else
+   (void)tag;

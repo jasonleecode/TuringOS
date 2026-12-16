@@ -1,0 +1,22 @@
+diff --git a/Makeconf.local b/Makeconf.local
+index 7606842..ccb00dc 100644
+--- a/Makeconf.local
++++ b/Makeconf.local
+@@ -15,7 +15,7 @@ export L4DIR
+ export CROSS_COMPILE
+
+ # Use the product-owned manifest when this checkout is embedded in TuringOS.
+-ifneq ($(wildcard $(L4DIR)/../conf/boards/virt.conf),)
++ifneq ($(wildcard $(L4DIR)/../conf/boards/virt/board.conf),)
+ MODULES_LIST ?= $(abspath $(L4DIR)/../conf/modules.list)
+ endif
+
+@@ -39,6 +39,8 @@ endif
+ # pkg/<name>/... → l4mk/pkg/<name>/...
+ ifneq ($(patsubst $(_PRJ)/pkg/%,,$(CURDIR)),$(CURDIR))
+   _REL := $(patsubst $(_PRJ)/pkg/%,%,$(CURDIR))
++  # Resolve physical package layers before deriving source and object paths.
++  -include $(_PRJ)/conf/Makeconf.layout
+   SRC_DIR    := $(_L4_ABS)/pkg/$(_REL)
+   PKGDIR_ABS := $(abspath $(SRC_DIR)/$(PKGDIR))
+   OBJ_DIR    := $(OBJ_BASE)/pkg/$(_REL)

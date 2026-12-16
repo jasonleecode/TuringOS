@@ -71,7 +71,7 @@ def make_disk(target, apps):
             f.truncate(32 * 1024 * 1024 + 4096 * blocks)
         subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", "-O", "^has_journal",
                         "-d", tree, disk], check=True)
-        subprocess.run([ROOT / "tools/seed_auth.sh", "--disk", disk],
+        subprocess.run([ROOT / "tools/run/seed_auth.sh", "--disk", disk],
                        check=True, stdout=subprocess.DEVNULL)
         os.link(disk, target)  # Publish only a finished image, without replacing an existing disk.
     return commands

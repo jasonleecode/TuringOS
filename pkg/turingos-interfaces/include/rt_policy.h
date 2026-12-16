@@ -9,7 +9,7 @@
 // Trusted static participants only. One private gate per registered thread.
 // The server takes priorities, call targets and lock permissions from Ned.
 namespace Rt {
-enum Op : unsigned { Register, Status, Begin, Finish, Lock, Unlock, Retire, Checkpoint, Submit, Listen, Reply, Try_lock };
+enum Op : unsigned { Register, Status, Begin, Finish, Lock, Unlock, Retire, Checkpoint, Submit, Listen, Reply, Try_lock, Abandon };
 constexpr int Protocol = 0x514;
 using Time = uint64_t;
 inline Time now_us() { return l4_kip_clock_ns(l4re_kip()) / 1000; }
@@ -60,6 +60,7 @@ public:
   int status(Status_info &info, Time until) const
   { return request(Status, 0, until, &info); }
   int retire(Time until) const { return request(Retire, 0, until); }
+  int abandon(Time until) const { return request(Abandon, 0, until); }
   // Between work units, voluntarily block if the current budget is exhausted.
   // Never park a lock owner or a server with an outstanding dependency.
   int checkpoint(Time until) const { return request(Checkpoint, 0, until); }

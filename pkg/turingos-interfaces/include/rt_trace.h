@@ -10,17 +10,18 @@ struct Trace {
   enum Kind { Out = 1, In, Call, Send, Receive };
   struct Event { uint32_t us, kind, cpu, priority; };
   Event events[8];
-  unsigned sequence, count;
+  unsigned sequence, count, pager_faults;
 
   bool capture(l4_cap_idx_t thread)
   {
-    constexpr unsigned Cookie = 0x52545431;
+    constexpr unsigned Cookie = 0x52545432;
     auto u = l4_utcb();
     auto mr = l4_utcb_mr_u(u)->mr;
     mr[0] = L4_THREAD_STATS_OP;
     mr[1] = Cookie;
     auto tag = l4_ipc_call(thread, u, l4_msgtag(L4_PROTO_THREAD, 2, 0, 0), L4_IPC_NEVER);
-    if (l4_error(tag) || tag.words() != 18 || mr[0] != Cookie) return false;
+    if (l4_error(tag) || tag.words() != 19 || mr[0] != Cookie) return false;
+    pager_faults = mr[18];
     sequence = mr[1];
     count = sequence < 8 ? sequence : 8;
     for (unsigned i = 0; i < count; ++i) {
