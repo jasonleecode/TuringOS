@@ -153,3 +153,4 @@ module rt-irq.io
 module rtmgr
 module rt-policy
 module rt-service
+module rtmgr-stall

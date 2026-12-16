@@ -12,6 +12,10 @@ struct Binding {
   unsigned owned = 0;
 };
 Binding bindings[8];
+// No queueing for Try_lock. Bound the transport even if the private gate
+// still exists but the manager no longer dispatches calls.
+constexpr Time Probe_us = 5000;
+constexpr Time Release_us = 200000;
 enum Health { Ready, Owner_dead, Poisoned };
 struct Slot {
   std::atomic<pthread_mutex_t *> mutex{nullptr};
@@ -31,7 +35,7 @@ void departing(void *arg)
   for (unsigned i = 0; i < 4; ++i) {
     if (!(b.owned & (1u << i))) continue;
     auto &s = slots[i];
-    s.health.store(s.robust ? Owner_dead : Poisoned);
+    if (s.health.load() != Poisoned) s.health.store(s.robust ? Owner_dead : Poisoned);
   }
   // Keep destroy() blocked until the old owner is gone from the broker.
   // An unconfirmed release must not let a new mutex reuse a live lock ID.
@@ -143,37 +147,47 @@ int __l4_pi_lock(pthread_mutex_t *m, timespec const *absolute, int attempt)
   auto b = self();
   int id = slot(m);
   if (id < 0 || !b) return EINVAL;
+  if (slots[id].health.load() == Poisoned) return ENOTRECOVERABLE;
   Client client(b->gate);
-  Time end = UINT64_MAX;
-  int rc = 0;
-  __atomic_add_fetch(&m->__m_count, 1, __ATOMIC_ACQ_REL);
-  if (attempt || absolute) rc = client.try_lock(id, end);
-  if (absolute && rc == EBUSY) {
+  Time start = now_us(), end = attempt ? start + Probe_us : UINT64_MAX;
+  bool expired = false;
+  if (absolute) {
     timespec now;
-    auto start = now_us();
     if (absolute->tv_nsec < 0 || absolute->tv_nsec >= 1000000000
-        || clock_gettime(CLOCK_REALTIME, &now)) rc = EINVAL;
-    else if (absolute->tv_sec < now.tv_sec
-             || (absolute->tv_sec == now.tv_sec && absolute->tv_nsec <= now.tv_nsec))
-      rc = ETIMEDOUT;
-    else {
+        || clock_gettime(CLOCK_REALTIME, &now)) return EINVAL;
+    expired = absolute->tv_sec < now.tv_sec
+              || (absolute->tv_sec == now.tv_sec && absolute->tv_nsec <= now.tv_nsec);
+    if (expired) {
+      // A free mutex may still be acquired immediately. Never enqueue.
+      end = start + Probe_us;
+    } else {
       Time seconds = Time(absolute->tv_sec) - Time(now.tv_sec);
-      if (seconds >= (UINT64_MAX - start) / 1000000 - 1) rc = EOVERFLOW;
-      else {
-        end = start + seconds * 1000000
-              + (absolute->tv_nsec - now.tv_nsec + 1000000999L) / 1000 - 1000000;
-        rc = client.lock(id, end);
-      }
+      if (seconds >= (UINT64_MAX - start) / 1000000 - 1) return EOVERFLOW;
+      end = start + seconds * 1000000
+            + (absolute->tv_nsec - now.tv_nsec + 1000000999L) / 1000 - 1000000;
     }
-  } else if (!attempt && !absolute) rc = client.lock(id, end);
+  }
+  __atomic_add_fetch(&m->__m_count, 1, __ATOMIC_ACQ_REL);
+  // Lock handles the free and contended cases atomically. Send and receive
+  // share this absolute deadline, including the very first IPC.
+  int rc = attempt || expired ? client.try_lock(id, end) : client.lock(id, end);
+  if (expired && rc == EBUSY) rc = ETIMEDOUT;
+  if (attempt && rc == ETIMEDOUT) rc = EBUSY;
   if (!rc) {
     Health health = slots[id].health.load();
     if (health != Poisoned) {
       b->owned |= 1u << id;
       return health == Owner_dead ? EOWNERDEAD : 0;
     }
-    rc = client.unlock(id, UINT64_MAX);
-    if (!rc) rc = ENOTRECOVERABLE;
+    // The previous owner abandoned the data during handoff. If release
+    // cannot be confirmed, retain the reference for TLS cleanup and block
+    // destruction/reuse of this slot.
+    Time release = end == UINT64_MAX ? now_us() + Release_us : end;
+    if (client.unlock(id, release)) {
+      b->owned |= 1u << id;
+      return ENOTRECOVERABLE;
+    }
+    rc = ENOTRECOVERABLE;
   }
   __atomic_sub_fetch(&m->__m_count, 1, __ATOMIC_ACQ_REL);
   return rc;
@@ -186,7 +200,7 @@ int __l4_pi_unlock(pthread_mutex_t *m)
   if (id < 0 || !b) return EINVAL;
   if (!(b->owned & (1u << id))) return EPERM;
   if (slots[id].health.load() == Owner_dead) slots[id].health.store(Poisoned);
-  int rc = Client(b->gate).unlock(id, UINT64_MAX);
+  int rc = Client(b->gate).unlock(id, now_us() + Release_us);
   if (!rc) {
     b->owned &= ~(1u << id);
     __atomic_sub_fetch(&m->__m_count, 1, __ATOMIC_ACQ_REL);

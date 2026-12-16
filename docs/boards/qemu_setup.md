@@ -11,7 +11,7 @@ ENTRY=native-shell ./build.sh --board virt all
 ./run_qemu_virt.sh --cfg native-shell --gtk
 ```
 
-启动器默认使用两颗 Cortex-A15、48 MiB 内存、800×600 ramfb、GTK、虚拟键盘和触控板。串口连接启动命令所在的终端。图形窗口在桌面程序运行前可能没有内容。
+启动器默认使用两颗 Cortex-A15、48 MiB 内存、800×600 ramfb、GTK、虚拟键盘和触控板。三个 `control-*` 入口使用 64 MiB，为控制服务、桌面和多级管道同时运行预留内核内存。串口连接启动命令所在的终端。图形窗口在桌面程序运行前可能没有内容。
 
 1. 在终端的 `login:` 提示后输入用户名。首次创建的开发盘使用 `root` 和 `12345678`。
 2. 登录后在 `turingos>` 输入 `run lvgl-desktop &`。出现 `lvgl-desktop: UI loop running` 表示程序已进入图形事件循环。
@@ -32,7 +32,7 @@ ENTRY=native-shell ./build.sh --board virt all
 
 - `--headless` 保留帧缓冲与输入设备，关闭显示输出。需要窗口时，退出后用 `--gtk` 或 `--vnc` 重新启动。
 - `--vnc 5901` 监听宿主机回环地址，可用 `vncviewer localhost:1` 查看。仍需在串口登录并启动桌面。
-- `--smp N` 指定核心数。复现 `control-demo`、`rt-policy` 和 `rt-service` 回归时使用 `--smp 2`。
+- `--smp N` 指定核心数。复现 `control-demo`、`control-shared`、`rt-policy` 和 `rt-service` 回归时使用 `--smp 2`。
 - `--cfg NAME` 选择已构建的镜像。默认加载 `native-shell`，关闭 `PKG_NATIVE_SHELL` 时默认加载 `minimal`。启动器优先读取 `$BUILD_OUT/artifacts/virt/NAME/bootstrap.elf`，未设置 `BUILD_OUT` 时使用仓库的 `build/` 目录。
 
 ## 磁盘与凭据
@@ -65,7 +65,7 @@ python3 tools/run/tcp_client.py --port 5555
 | 现象 | 检查方法 |
 |---|---|
 | 找不到镜像 | 检查构建的 `ENTRY`、启动的 `--cfg` 及两条命令的 `BUILD_OUT` 是否一致 |
-| 窗口空白 | 回到串口终端登录。确认入口是 `native-shell` 或 `control-demo`，然后启动桌面 |
+| 窗口空白 | 回到串口终端登录。确认入口是 `native-shell`、`control-demo` 或 `control-shared`，然后启动桌面 |
 | 只有测试输出，没有登录提示 | `rt-service` 等独立镜像只运行实验，改用开发入口 |
 | GTK 初始化失败 | 无图形会话时使用 `--headless` 或 `--vnc` |
 | 端口占用 | 关闭其他实例，调整 TCP 端口，或用 `--no-net` 运行无需网络的工作 |

@@ -48,7 +48,9 @@ mkdir -p "$BUILD_OUT"
 BUILD_OUT=$(cd "$BUILD_OUT" && pwd -P)
 KERNEL_BUILD="$BUILD_OUT/kernel_$BUILD_KEY"
 # Keep the experimental scheduler configuration out of the standard kernel.
-if [[ $requested_entry == rt-service && $BOARD == virt ]]; then
+experimental_kernel=0
+if [[ $BOARD == virt && ( $requested_entry == rt-service || $requested_entry == control-recovery ) ]]; then
+    experimental_kernel=1
     KERNEL_BUILD="${KERNEL_BUILD}_service"
 fi
 L4RE_BUILD="$BUILD_OUT/l4re_$BUILD_KEY"
@@ -141,7 +143,7 @@ build_kernel() (
         $MAKE -C "$KERNEL_BUILD" olddefconfig CROSS_COMPILE="$CROSS_COMPILE"
     fi
 
-    if [[ $requested_entry == rt-service && $BOARD == virt ]]; then
+    if (( experimental_kernel )); then
         local config="$KERNEL_BUILD/globalconfig.out"
         if ! grep -qx CONFIG_TURINGOS_RT=y "$config" || ! grep -qx CONFIG_ONE_SHOT=y "$config"; then
             sed -i '/CONFIG_TURINGOS_RT\|CONFIG_ONE_SHOT/d' "$config"
@@ -309,8 +311,8 @@ publish_kernel() (
     temp=$(mktemp -d "$BUILD_OUT/.fiasco.XXXXXX")
     trap 'rm -rf "$temp"' EXIT
     "${CROSS_COMPILE}objcopy" -R .gnu_debuglink "$KERNEL_BUILD/fiasco" "$temp/fiasco"
-    if [[ $requested_entry == rt-service ]]; then
-        publish "$temp/fiasco" "$ARTIFACTS/rt-service/fiasco"
+    if (( experimental_kernel )); then
+        publish "$temp/fiasco" "$ARTIFACTS/$requested_entry/fiasco"
     else
         publish "$temp/fiasco" "$ARTIFACTS/fiasco"
     fi

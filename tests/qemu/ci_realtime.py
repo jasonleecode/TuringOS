@@ -7,16 +7,16 @@ import tempfile
 from artifacts import image
 
 
-def boot(entry, trace=None):
+def boot(entry, trace=None, *, memory="48M", timeout=7):
     command = ["qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15",
-               "-m", "48M", "-smp", "2", "-nic", "none", "-display", "none",
+               "-m", memory, "-smp", "2", "-nic", "none", "-display", "none",
                "-monitor", "none", "-serial", "stdio", "-no-reboot", "-kernel", image(entry)]
     if trace is not None:
         command[2] = "virt,gic-version=2"
         command.extend(["-trace", f"enable=gic_acknowledge_irq,file={trace}"])
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=7)
+                                stderr=subprocess.STDOUT, timeout=timeout)
     except subprocess.TimeoutExpired as stopped:
         # A completed guest idles. Require explicit results from every participant.
         output = (stopped.stdout or b"").decode(errors="replace")
@@ -65,13 +65,39 @@ def check_service():
     output = boot_with_irq("rt-service")
     for cpu in (0, 1):
         result(output, rf"RT_TRACE PASS cpu={cpu} priority=80 records=8 overwritten=(\d+)")
-    seconds, = result(output, r"RT_ALARM PASS seconds=(\d+)")
+    seconds, alarm = result(output, r"RT_ALARM PASS seconds=(\d+) id=(\d+)")
+    request, queue, lock, irq, reply, service = result(
+        output, r"RT_IO_CHAIN PASS id=(\d+) queue_us=(\d+) lock_us=(\d+) irq_us=(\d+) "
+                r"reply_us=(\d+) service_us=(\d+)")
+    if not (request == alarm and request and irq and lock and
+            lock + irq + reply <= service and queue + service <= 2000000):
+        raise RuntimeError("RTC request timeline does not match the delivered IRQ")
     for prio in (15, 80):
         value, = result(output, rf"RT_READER PASS priority={prio} seconds=(\d+)")
         if seconds >= 86400 or value != seconds:
             raise RuntimeError("reader did not receive the alarm sample")
     result(output, "RT_DEVICE PASS requests=6 peak=2 active=0 pi=15-80-10 timedout=1")
     result(output, "RT_ROBUST PASS owner_dead=2 repaired=1 poisoned=1")
+    stalled, = result(output, r"RT_STALL PASS send=1 reply=1 try=1 elapsed_us=(\d+)")
+    if not 20000 <= stalled < 80000:
+        raise RuntimeError("stalled manager ignored the lock deadline")
+    rounds, worst = result(output, r"RT_HANDOFF PASS rounds=(\d+) stalled_owner=1 restored=10 max_us=(\d+)")
+    if rounds != 6 or output.count("RT_INJECT handoff") != rounds or not 48000 <= worst < 90000:
+        raise RuntimeError("manager did not pause at each handoff or waiting thread missed timeout")
+    outer, inner, fresh = result(
+        output, r"RT_NESTED PASS outer=(\d+) inner=(\d+) fresh=(\d+) revoked=10 late=1")
+    if not 0 < outer < inner < fresh:
+        raise RuntimeError("nested timeout lost request identity")
+    reject, = result(output, r"RT_ADMISSION PASS depleted=1 rejected=1 served=1 reject_us=(\d+)")
+    if reject >= 25000:
+        raise RuntimeError("admission waited for the short request to time out")
+    request, queue, lock, to_low, refill, held, total, charged, lost, trace_read = result(
+        output, r"RT_CHAIN PASS id=(\d+) cpus=1-0-1 queue_us=(\d+) lock_us=(\d+) to_low_us=(\d+) "
+                r"refill_us=(\d+) held_us=(\d+) total_us=(\d+) charged_us=(\d+) overwritten=(\d+) "
+                r"trace_read_ns=(\d+)")
+    if not (request and 9000 <= charged <= 10000 and to_low and refill and to_low + refill <= held
+            and lost and trace_read <= total * 1000 and queue + lock + held <= total < 450000):
+        raise RuntimeError("lost request timing or execution credit during migration")
     recovery, = result(output, r"RT_POOL PASS priority=65 depleted=1 reset=1 replay=0 poisoned=1 request_us=(\d+)")
     if not 0 < recovery < 200000:
         raise RuntimeError("lost service recovery exceeded 200 ms")

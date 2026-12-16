@@ -1,5 +1,6 @@
 #include "../server/policy.h"
 #include "../../../turingos-interfaces/include/rt_resource.h"
+#include "../../../turingos-interfaces/include/rt_sensor.h"
 #include <cassert>
 
 using namespace Rt;
@@ -65,6 +66,8 @@ static void handoff()
     return id != 4; // IPC timed out between selection and delivery
   };
   assert(p.unlock(1, 0, 7, deliver) == EPERM && !calls);
+  p.release(0, 0, 7, [](int rc) { assert(!rc); return false; }, deliver);
+  assert(!calls && p.actor[4].dependency == 0);
   assert(!p.unlock(0, 0, 7, deliver) && calls == 2);
   assert(p.actor[1].dependency == 3 && p.actor[2].dependency == 3);
   assert(!p.busy(4) && !p.busy(5));
@@ -116,6 +119,11 @@ static void kernel_budget()
   Actor worker;
   assert(worker.configure("first:20:0:8:10000:500000:1:2000:2:400:1", gate, Clients));
   assert(worker.pool == 1 && worker.budget.kernel() && worker.budget.reserve == 400);
+  assert(!worker.migration_mask);
+  Actor mobile;
+  assert(mobile.configure("first:20:0:8:10000:200000:1:2000:2:400:1:3", gate, Clients));
+  assert(mobile.pool == 1 && mobile.may_migrate(1) && mobile.may_migrate(0));
+  assert(!Actor{}.configure("bad:20:0:8:10000:200000:1:2000:2:400:1:3:4", gate, Clients));
   assert(Actor{}.configure("old:20:0:0:0:0", gate, Clients));
   assert(Actor{}.configure("fifo:20:0:0:0:0:0:4294967295:0", gate, Clients));
   assert(!Actor{}.configure("bad:20:0:0:0:0:0:4294967296:0", gate, Clients));
@@ -195,6 +203,29 @@ static void messages()
   assert(p.best_sender(1) == 2 && p.actor[2].payload == 127);
   p.accept(1, 2);
   assert(!p.complete(1, to) && to == 2);
+}
+
+static void nested_timeout()
+{
+  auto p = group();
+  p.actor[0].base = 45;
+  p.actor[2].base = 80;
+  assert(p.submit(2, 1, 1, 30) == EINPROGRESS);
+  p.accept(1, 2);
+  assert(p.submit(1, 2, 2, 80) == EINPROGRESS);
+  p.accept(0, 1);
+  p.recompute(3);
+  assert(p.actor[0].effective == 80 && p.actor[1].effective == 80);
+  p.recompute(30);
+  // Service 1 remains blocked on its own request. Its original caller
+  // has stopped waiting, so 0 must now run at 1's base priority.
+  assert(p.actor[1].effective == 20 && p.actor[0].effective == 20);
+  unsigned to;
+  assert(!p.complete(0, to) && to == 1);
+  assert(p.complete(1, to) == ETIMEDOUT);
+  p.recompute(31);
+  assert(!p.busy(0) && !p.busy(1) && !p.busy(2));
+  assert(p.actor[0].effective == 20);
 }
 
 static void sporadic()
@@ -292,8 +323,133 @@ static void workers()
   assert(nested.actor[0].effective == 10);
 }
 
+static void admission()
+{
+  auto p = group();
+  auto &service = p.actor[0];
+  auto &b = service.budget;
+  b.mode = Budget::Kernel;
+  b.low = true;
+  b.next = 100;
+  assert(p.admission_budgets(1, 100) == 1 && !p.admission_budgets(1, 101));
+  assert(p.submit(1, 13, 10, 100) == EAGAIN);
+  assert(!p.busy(1));
+  assert(p.submit(1, 13, 10, 101) == EINPROGRESS);
+  assert(p.best_sender(0) == 1 && p.actor[1].submitted == 10);
+  service.pool = p.actor[2].pool = 1;
+  p.actor[3].server = 0;
+  assert(p.submit(3, 14, 11, 90) == EINPROGRESS);
+  assert(p.actor[3].dependency == 2 && p.best_sender(0) == 1);
+  assert(!service.may_migrate(1));
+  service.migration_mask = 3;
+  assert(service.may_migrate(0) && service.may_migrate(1));
+  assert(!service.may_migrate(2) && !service.may_migrate(32));
+
+  auto nested = group();
+  nested.actor[0].budget = b;
+  assert(!nested.lock(0, 0, 1, 200));
+  assert(nested.lock(1, 0, 2, 150) == EINPROGRESS);
+  assert(nested.admission_budgets(2, 80) == 1);
+  assert(nested.submit(2, 1, 10, 80) == EAGAIN && !nested.busy(2));
+  nested.actor[1].deadline = 50;
+  assert(!nested.admission_budgets(2, 80));
+  assert(nested.submit(2, 1, 10, 80) == EINPROGRESS);
+}
+
+static void restart()
+{
+  auto p = group();
+  auto &a = p.actor[0];
+  a.supervised = true;
+  a.active = false;
+  assert(!a.activate(0) && a.generation == 1);
+  assert(a.activate(0) == EALREADY);
+  assert(p.submit(1, 100, 1, 50) == EINPROGRESS);
+  p.accept(0, 1);
+  unsigned errors = 0;
+  auto give = [](unsigned, Time) { assert(false); return false; };
+  auto reject = [&](unsigned i, int e) { assert(i == 1 && e == ECONNRESET); ++errors; };
+  p.abandon(0, 2, give, reject, true);
+  assert(errors == 1 && !p.busy(0) && !p.busy(1));
+  assert(a.activate(1) == ESTALE && !a.active);
+  assert(!a.activate(0) && a.generation == 2);
+  unsigned id;
+  assert(p.complete(0, id) == EINVAL);
+  assert(p.submit(1, 101, 3, 60) == EINPROGRESS);
+  p.accept(0, 1);
+  assert(!p.complete(0, id) && id == 1);
+  p.abandon(0, 4, give, reject, true);
+  a.generation = 0xfff;
+  assert(a.activate(0) == EOVERFLOW);
+  Resource<1> old, fresh;
+  assert(old.set_instance(1) && fresh.set_instance(2));
+  auto read = [] { return 25; };
+  int prev = old.dispatch(1, command(Io::Open), read);
+  int cur = fresh.dispatch(1, command(Io::Open), read);
+  assert(prev > 0 && cur > 0 && prev != cur);
+  assert(fresh.dispatch(1, command(Io::Read, prev), read) == -EBADF);
+  assert(!fresh.set_instance(1));
+  fresh.disconnect(2);
+  assert(fresh.active() == 1);
+  fresh.disconnect(1);
+  assert(!fresh.active() && fresh.dispatch(1, command(Io::Read, cur), read) == -EBADF);
+  for (unsigned i = 1; i < 0xfff; ++i) {
+    assert(fresh.dispatch(1, command(Io::Open), read) > cur);
+    fresh.disconnect(1);
+  }
+  assert(fresh.dispatch(1, command(Io::Open), read) == -EOVERFLOW);
+}
+
+static void repeated_loss()
+{
+  auto p = group();
+  auto &service = p.actor[0];
+  service.active = false;
+  service.supervised = true;
+  auto give = [](unsigned, Time) { assert(false); return false; };
+  unsigned resets = 0;
+  auto reset = [&](unsigned i, int rc) { assert(i == 1 && rc == ECONNRESET); ++resets; };
+  unsigned to;
+  for (unsigned round = 1; round <= 64; ++round) {
+    Time now = round * 100;
+    assert(!service.activate(0) && service.generation == round);
+    assert(p.complete(0, to) == EINVAL);
+    assert(p.submit(1, round, now, now + 20) == EINPROGRESS);
+    if (round % 2) p.accept(0, 1);  // Alternate pre-delivery and in-flight loss.
+    p.abandon(0, now + 1, give, reset, true);
+    assert(resets == round && !p.busy(0) && !p.busy(1) && !p.next_event(now + 2));
+    assert(service.effective == service.base && p.best_sender(0) == None);
+    assert(p.submit(1, round, now + 2, now + 20) == ECONNRESET);
+  }
+  assert(!service.activate(0));
+  assert(p.submit(1, 100, 6500, 6520) == EINPROGRESS);
+  p.accept(0, 1);
+  p.abandon(1, 6501, give, reset, true);
+  assert(service.effective == service.base && p.complete(0, to) == ETIMEDOUT);
+  assert(!p.busy(0) && !p.busy(1) && resets == 64);
+}
+
 static void resources()
 {
+  Resource<1> leased;
+  auto measure = [] { return 42; };
+  int handle = leased.dispatch(7, command(Io::Open), measure, 500);
+  assert(handle > 0);
+  assert(leased.dispatch(7, command(Io::Read, handle), measure, 600) == 42);
+  assert(leased.next_expiry(800) == 600 && leased.next_expiry(450) == 450);
+  for (unsigned now = 100; now < 600; now += 50) {
+    assert(!leased.expire(now));
+    assert(leased.dispatch(8, command(Io::Open), measure, now + 500) == -EMFILE);
+    assert(leased.dispatch(8, command(Io::Read, handle), measure, now + 500) == -EBADF);
+  }
+  assert(leased.expire(600) == 1 && !leased.active());
+  assert(leased.dispatch(8, command(Io::Open), measure, 1100) > handle);
+  assert(leased.dispatch(7, command(Io::Read, handle), measure, 1100) == -EBADF);
+  static_assert(Sensor::valid(Sensor::pack(2500, 80)));
+  static_assert(!Sensor::valid(Sensor::pack(2500, 25)));
+  static_assert(!Sensor::valid(Sensor::pack(2551, 80)));
+  static_assert(!Sensor::valid(Sensor::pack(2500, 80) ^ Sensor::Simulated));
+  static_assert(!Sensor::valid(unsigned(-EBADF)));
   Resource<2> r;
   r.prepare();
   auto read = [] { return 12; };
@@ -302,6 +458,7 @@ static void resources()
   };
   int a = op(0, Io::Open), b = op(1, Io::Open);
   assert(a > 0 && b > 0 && a != b);
+  assert(!r.expire(UINT64_MAX) && r.active() == 2);
   assert(op(2, Io::Open) == -EMFILE);
   assert(op(1, Io::Read, a) == -EBADF);
   assert(op(0, Io::Write, a) == -EROFS);
@@ -319,8 +476,12 @@ static void resources()
 int main()
 {
   departure();
+  admission();
+  restart();
+  repeated_loss();
   workers();
   messages();
+  nested_timeout();
   sporadic();
   resources();
   chain();

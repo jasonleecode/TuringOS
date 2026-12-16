@@ -20,7 +20,8 @@ TuringOS 使用 L4Re 的 `modules.list` 机制管理启动项。virt 的开发�
 | 入口 | 用途 |
 |------|------|
 | `native-shell` | QEMU virt 开发系统 |
-| `control-demo` | [双核 virt 同时运行控制任务与开发系统](architecture.md)，支持 `run rtstat` |
+| `control-demo`、`control-shared` | [双核 virt 同时运行控制任务与开发系统](architecture.md)，控制线程分别使用 CPU 1 和 CPU 0，支持 `run rtstat` |
+| `control-recovery` | [整机故障注入](rt-validation.md#整机故障注入)，驱动会自动退出两次，双核 virt |
 | `bbb-native-shell` | BBB 串口系统，shell 仅获得认证和 RTC 服务 |
 | `rt-check` | virt 锁超时、池耗尽和周期唤醒检查 |
 | `rt-loop` | virt 控制进程、定时输入进程和后台负载 |
@@ -67,7 +68,9 @@ module[arch=arm64] binary           # 仅特定架构
 
 ### 复用已有产品
 
-`control-demo` 与 `native-shell` 采用相同的 `dev` 构建配置。两者都引用 `module-group virt-services`。公共组须在引用前定义，组内只列普通 `module`。在 `products.json` 中，`control-demo` 通过 `"extends": "native-shell"` 继承构建根包，只额外声明 `benchmark/rt-loop`。检查器只允许同板型、同配置的一层继承，并检查基础模块是否完整。
+`control-demo`、`control-shared` 和 `native-shell` 都采用 `dev` 构建配置，引用 `module-group virt-services`。公共组须在引用前定义，组内只列普通 `module`。两个控制入口都通过 `"extends": "native-shell"` 继承构建根包，另声明 `rtmgr` 和 `benchmark/rt-loop`。检查器只允许同板型、同配置的一层继承，并检查基础模块是否完整。启动时 [control-shared.cfg](../../conf/profiles/dev/control-shared.cfg) 复用完整控制配置，只改变控制线程的 CPU。
+
+温度驱动放在公共组之外，便于 [control-recovery.cfg](../../conf/profiles/dev/control-recovery.cfg) 对应的模块表通过 `module[fname=...]` 将测试版驱动、管理器和控制程序映射到相同的 ROM 名称。该入口使用单独的 [benchmark/rt-recovery](../../pkg/benchmark/rt-recovery) 构建目标。其他开发入口打包普通驱动。
 
 进程权限由 Ned 脚本分配。构建根包继承只影响编译依赖。两个入口通过不同启动参数选择 CPU 分配和状态页权限，复用同一个 `native-shell.cfg`。
 

@@ -2,7 +2,7 @@
 
 [文档导航](README.md) · [QEMU 登录与显示](boards/qemu_setup.md) · [应用开发](../pkg/devkit/README.md)
 
-本页针对 QEMU virt 的 `native-shell` 和 `control-demo`。以下命令都在登录后的 `turingos>` 提示符执行。不同板型的 Shell 可用命令和服务权限可能不同。
+本页针对 QEMU virt 的 `native-shell`、`control-demo` 和 `control-shared`。以下命令都在登录后的 `turingos>` 提示符执行。不同板型的 Shell 可用命令和服务权限可能不同。
 
 ## 运行与退出
 
@@ -22,7 +22,7 @@ list_tasks
 | 系统信息 | `uname`、`info`、`date`、`uptime`、`env` |
 | 任务与日志 | `list_tasks`、`top`（按 `q` 退出）、`dmesg` |
 | 网络 | `ifconfig`、`ping`、`nslookup`、`tcpecho` |
-| 观察模拟控制进程 | 在 `control-demo` 中运行 `run rtstat` |
+| 观察模拟控制进程 | 在两个控制入口中执行 `run rtstat`。用 `svc restart temp0` 重启温度驱动后，再检查 `instance` 和 `stale_handles` |
 
 Shell 支持历史记录、方向键、Tab 补全、引号和转义。内建命令直接操作会话。独立工具由 spawnd 从 ROM 装载并继承工作目录。[命令表](../pkg/apps/native_shell/server/src/commands.cc)和[开发镜像模块清单](../conf/profiles/dev/modules.list)分别列出内建命令和随镜像打包的程序。
 

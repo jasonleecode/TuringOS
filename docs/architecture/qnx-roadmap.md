@@ -1,6 +1,6 @@
 # TuringOS 实时系统开发路线图
 
-2026-12-16 · 参照 QNX SDP 8.0 · 实验基线 `7cc7a98`
+2026-12-16 · 参照 QNX SDP 8.0 · 含 `7cc7a98` 之后的 P0 修复
 
 目标是在同一个 Fiasco / L4Re 系统中，让实时线程和普通应用共存。用户态服务在处理请求时保留调用者的实时性要求，驱动故障时有明确的响应，整条控制链的最坏耗时可以分析和验证。优先对齐可观察的行为与开发接口，保留 L4 的能力授权、地址空间和现有启动体系。暂不承诺 QNX 二进制兼容。
 
@@ -14,9 +14,9 @@
 
 | 范围 | 已验证 | 尚需完成 |
 |---|---|---|
-| IPC、锁与故障退出 | 双核消息继承、静态线程池、忙服务提权和撤销、pthread 交接与修复、线程对象丢失后拒绝重放并切换接收者 | 普通 L4 IPC 的继承与撤销。进程失联、服务重启和设备会话清理。逐请求关联排队、锁等待、设备等待与回复，量化最坏阻塞 |
-| 前台 CPU 预算 | 实验内核在切换时记账，运行中耗尽时中断降级。已覆盖非协作负载和持锁继承，费用记到执行线程 | 实测目标板定时器和中断延迟上界。验证迁移、代客户执行和预算耗尽时整条阻塞链的最坏时延 |
-| 关键路径内存与时间 | 对预算与设备服务线程分别检查预热后的 Pager 请求，限制了会话和锁表容量 | 其他线程、最深栈、运行期动态分配、缓存和总线干扰。按具体部署验证共享核心、绑定核心及 IRQ 路由，给出执行和阻塞上界 |
+| IPC、锁与故障退出 | 托管消息继承、限时锁、线程池改派、整进程重启和旧句柄拒绝 | 普通 L4 IPC 的继承与撤销。验证服务线程卡死、管理器自身重启和更多设备的会话清理 |
+| 前台 CPU 预算 | 实验内核在切换时记账，运行中耗尽时中断降级。持锁线程跨核迁移和继承不增加额度，费用记到执行线程 | 实测目标板定时器和中断延迟上界。分析代客户执行和预算耗尽时整条阻塞链的最坏时延 |
+| 关键路径内存与时间 | 已在整机实验镜像检查输入、控制、温度采样和管理器四条线程的 Pager 请求、堆调用及栈深度 | 还需覆盖未插桩库、启动和异常路径、其他线程、缓存和总线干扰。按具体部署验证共享核心、绑定核心及 IRQ 路由，给出执行和阻塞上界 |
 | 实体板 | BBB 控制镜像可构建，采集工具可识别合成记录的错误 | 固定产品时限和负载范围，在同一镜像上完成基线、压力和故障注入的板级测量，核对分析上界 |
 
 [源码布局与工具迁移](source-layout.md)和 [P0 复测记录](rt-validation.md#本轮回归记录)分别维护。下表保留实验开始前的能力，避免将历史数据当作当前结论。
@@ -25,7 +25,7 @@
 
 | 领域 | QNX 参考行为 | TuringOS 当前证据 |
 |---|---|---|
-| 调度与亲和性 | [按线程选择 FIFO、RR、Sporadic](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/kernel_SchedulingAlgorithms.html)，[允许跨核运行或绑定指定核心](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/multicore.html) | [control-demo](../../conf/profiles/dev/control-demo.cfg) 分核运行完整普通服务与控制链。[rt-policy](../../conf/profiles/bench/rt-policy.cfg) 用专门的计算负载制造同核竞争。尚需在完整系统中用同一组应用验证两种部署 |
+| 调度与亲和性 | [按线程选择 FIFO、RR、Sporadic](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/kernel_SchedulingAlgorithms.html)，[允许跨核运行或绑定指定核心](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.prog/topic/multicore.html) | [control-demo](../../conf/profiles/dev/control-demo.cfg) 与 [control-shared](../../conf/profiles/dev/control-shared.cfg) 对照分核和同核部署。完整系统回归使用相同的计算负载、桌面、网络、存储和驱动重启场景 |
 | 同步 IPC | [按消息优先级处理请求](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/ipc_Priority_inheritance_messages.html)，服务忙时有[提权机制](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/ipc_Server_boost.html) | [rtmgr](../../pkg/services/rtmgr/server/policy.h) 依赖显式登记和静态服务目标。单核、最多 8 个受信任线程，普通 L4 IPC 不自动参与 |
 | 同步和预算 | [互斥锁优先级继承](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/p/pthread_mutexattr_setprotocol.html)与 [Sporadic 高低优先级切换、预算补充](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/kernel_Sporadic_scheduling.html) | 实验支持 4 把托管锁，普通 pthread 锁尚未接入。1 ms 采样、固定窗口降级和协作等待已验证。10 ms 配额下单窗口总 CPU 峰值为 11–12 ms，包含降级后执行，尚缺高优先级执行时间的单独统计 |
 | 用户态设备服务 | [资源管理器按路径接收标准文件操作](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.user_guide/topic/os_intro_RESMGR.html)，[中断由关联线程处理](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.getting_started/topic/s1_inter_Handling.html) | 已有 [devfs](../../pkg/runtime/devfs/lib/devfs.cc)、[设备登记表](../../pkg/turingos-interfaces/include/device_table.h)与[驱动监督](../../pkg/services/devmgr/server/main.cc)。虚拟 RTC 的 IRQ 已验证定向交付，其他设备及实体板仍需验证 |
@@ -46,7 +46,7 @@
 
 ## P1 · 让实际系统服务采用这些机制
 
-- **资源管理器和事件通知**。在现有 VFS 与设备命名空间上提供公共服务库。先迁移 `temp0`，验证独立打开状态、权限、读写、设备控制、非阻塞 I/O、等待和关闭。参考 [QNX pulses](https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/ipc_Pulses.html) 与[阻塞超时](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/t/timer_timeout.html)，规定队列满、事件合并与客户端失联的行为。
+- **资源管理器和事件通知**。在现有 VFS 与设备命名空间上提供公共服务库。从 `temp0` 的托管读通道扩展到标准文件接口，验证独立打开状态、权限、读写、设备控制、非阻塞 I/O、等待和关闭。参考 [QNX pulses](https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/ipc_Pulses.html) 与[阻塞超时](https://qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/t/timer_timeout.html)，规定队列满、事件合并与客户端失联的行为。
 - **慢请求隔离**。[netd](../../pkg/services/netd/server/main.cc) 的主动连接路径包含同步连接和最长 2 秒的接收等待。将设备等待移出共享分发线程，限制队列和工作线程数。用一个慢连接和一个高优先级请求同时验证，随后覆盖存储、日志和其他驱动。
 - **故障恢复**。从已有驱动探测与限次重启扩展到请求中断、服务重连、旧句柄失效和状态恢复。注入卡死、崩溃、连续重启，分别测量故障发现、输出转入预定状态、服务恢复的时间。禁止重放过期控制动作。
 - **开发与构建**。让 [产品清单](../../conf/products.json)、启动模块和权限表接受一致性检查，按用途区分公共接口、系统服务、板级代码与测试。将单包冷构建、接口变更重链、无改动构建、镜像一致性、IPC 尾延迟和普通应用吞吐纳入同一版本报告。

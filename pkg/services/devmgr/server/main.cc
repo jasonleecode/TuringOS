@@ -14,6 +14,7 @@
 #include <l4/turingos/device_supervisor.h>
 #include <l4/turingos/spawn_ipc.h>
 #include <l4/turingos/device_table.h>
+#include <l4/turingos/rt_policy.h>
 
 namespace {
 struct Driver {
@@ -44,6 +45,7 @@ public:
 void *monitor(void *)
 {
   auto registry = L4Re::Env::env()->get_cap<L4Re::Namespace>("dev");
+  auto reset = L4Re::Env::env()->get_cap<void>("reset_temp");
   auto probe = L4Re::Util::make_unique_cap<void>();
   for (;;) {
     auto now = l4_kip_clock(l4re_kip());
@@ -80,6 +82,10 @@ void *monitor(void *)
         d.attempts = 0;
       }
       if (d.attempts >= 3) continue;
+      // Only after wait() confirmed exit. A lost acknowledgement leaves
+      // the device offline until a successful, idempotent reset.
+      if (reset.is_valid() && !strcmp(device.name, "temp0")
+          && Rt::Client(reset.cap()).revoke(Rt::now_us() + 50000)) continue;
       ++d.attempts;
       d.last_response = now;
       auto path = L4::Ipc::Array<char const>(strlen(device.driver) + 1, device.driver);

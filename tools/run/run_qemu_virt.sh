@@ -97,7 +97,9 @@ while [[ $# -gt 0 ]]; do
             echo "  --cfg NAME            指定配置 (加载 bootstrap_NAME.elf)
                         常用配置:
                           native-shell      原生 Shell (默认)
-                          control-demo      实时控制与完整 Shell 服务共存 (至少 2 核)
+                          control-demo      控制线程绑 CPU 1，普通应用在 CPU 0 (至少 2 核)
+                          control-shared    控制线程与普通应用共享 CPU 0 (至少 2 核)
+                          control-recovery  故障注入实验，自动退出客户端和温度驱动 (至少 2 核)
                           rt-policy         同核优先级继承、预算与外设 IRQ (至少 2 核)
                           rt-service        跨核设备服务、内核追踪和 pthread PI (至少 2 核)
                           lvgl-demo         图形演示
@@ -155,7 +157,7 @@ if [[ -z $CFG_NAME ]]; then
     CFG_NAME=native-shell
     if grep -qs '^# CONFIG_PKG_NATIVE_SHELL is not set$' "$out/l4re_virt/.kconfig"; then CFG_NAME=minimal; fi
 fi
-if [[ ( $CFG_NAME == control-demo || $CFG_NAME == rt-policy || $CFG_NAME == rt-service ) && $SMP_CPUS -lt 2 ]]; then
+if [[ ( $CFG_NAME == control-* || $CFG_NAME == rt-policy || $CFG_NAME == rt-service ) && $SMP_CPUS -lt 2 ]]; then
     echo "$CFG_NAME requires CPU 0 and CPU 1. Use --smp 2 or more." >&2
     exit 2
 fi
@@ -172,6 +174,9 @@ MACHINE_TYPE="arm"
 QEMU_ARCH="qemu-system-arm"
 CPU="-cpu cortex-a15"
 MEM="-m 48M"
+# The control pair, manager and desktop must fit alongside a three-stage
+# pipeline. At 48 MiB Fiasco's global kernel allocator runs out of pages.
+if [[ $CFG_NAME == control-* ]]; then MEM="-m 64M"; fi
 MACHINE="-M virt"
 
 # ---- 网络参数 ----

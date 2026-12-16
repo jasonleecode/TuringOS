@@ -26,9 +26,13 @@ int main()
   }
   auto now = l4_kip_clock_ns(l4re_kip());
   bool stale = now < s.updated_ns || now - s.updated_ns > 3ULL * Rt_status::Period_us * 1000;
-  printf("RT_STATUS %s cpu=%u samples=%u last_ns=%u max_ns=%u sum_ns=%llu age_us=%llu ro=1\n",
+  printf("RT_STATUS %s cpu=%u samples=%u last_ns=%u max_ns=%u sum_ns=%llu age_us=%llu ro=1 "
+         "reads=%u unavailable=%u stale_handles=%u instance=%u priority=%u device_max_us=%u "
+         "valid=%u output=%u recovery_us=%u\n",
          s.failed ? "FAILED" : stale ? "STALE" : "RUNNING",
          s.cpu, s.completed, s.last_ns, s.max_ns, (unsigned long long)s.sum_ns,
-         (unsigned long long)((now - s.updated_ns) / 1000));
+         (unsigned long long)((now - s.updated_ns) / 1000), s.device_reads,
+         s.unavailable, s.stale_handles, s.instance, s.device_priority, s.device_max_us,
+         s.sample_valid, s.output, s.recovery_us);
   return s.failed || stale;
 }

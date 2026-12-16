@@ -29,7 +29,7 @@ ENTRY=rt-service ./build.sh --board virt all
 
 - `conf/boards/<board>/board.conf` 选择架构、内核模板、平台和默认入口。设备资源文件放在对应板目录，RPi4 的默认配置在 `conf/boards/rpi4/defconfig`。
 - [产品清单](../../conf/products.json)关联板型、场景和构建根包。[公共启动参数](../../conf/modules.list)包含四份独立的模块清单。每份清单和本场景的 Ned 脚本放在一起。共用的权限配置在 [domains.lua](../../conf/profiles/domains.lua)。
-- `minimal` 用于最小启动，`dev` 用于开发系统，`rt` 用于独立控制路径，`bench` 用于基准和实验。分类决定镜像内容，调度仍以线程为单位。`control-demo` 属于 dev，`rt-service` 属于 bench。
+- `minimal` 用于最小启动，`dev` 用于开发系统，`rt` 用于独立控制路径，`bench` 用于基准和实验。分类决定镜像内容，调度仍以线程为单位。两个控制入口 `control-demo`、`control-shared` 属于 dev，`rt-service` 属于 bench。
 - [配置校验](../../tools/build/products.py)和打包使用同一份资源搜索路径，依次查当前板、当前场景、共享配置与上游示例。BBB 和 RPi4 可通过 `$BUILD_OUT/credentials/<board>/board-shadow` 覆盖空凭据文件。
 
 ## 配置和增量构建
@@ -46,7 +46,7 @@ ENTRY=rt-service ./build.sh --board virt all
 | 重链受影响程序并打包 | `ENTRY=native-shell ./build.sh --board virt --pkg klog` |
 | 冷构建与增量回归 | `tests/host/ci_build_smoke.sh`，使用独立测试目录 |
 
-`allnoconfig` 关闭可选产品包。关闭 `PKG_NATIVE_SHELL` 后默认生成 `minimal`，仍可用 `ENTRY` 指定其他入口。内核、用户态和发布文件按板型隔离。`rt-service` 另用 `kernel_virt_service` 目录构建实验内核。
+`allnoconfig` 关闭可选产品包。关闭 `PKG_NATIVE_SHELL` 后默认生成 `minimal`，仍可用 `ENTRY` 指定其他入口。内核、用户态和发布文件按板型隔离。`rt-service` 与 `control-recovery` 另用 `kernel_virt_service` 目录构建实验内核。两者分别在各自入口目录发布 `fiasco`。测试版管理器与驱动通过 Make 的 `vpath` 复用源文件，目标文件保存在独立的构建目录。
 
 重复执行相同命令时，构建器核对源码、工具、环境和输出记录。设置 `TURINGOS_FAST_BUILD=0` 可强制执行完整的 Make 依赖检查。内核版本时间默认取内核提交时间，可用 `SOURCE_DATE_EPOCH` 和 `KBUILD_BUILD_VERSION` 指定时间和编号。
 

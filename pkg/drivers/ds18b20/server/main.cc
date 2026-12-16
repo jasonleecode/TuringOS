@@ -14,6 +14,9 @@
  */
 
 #include <cstdio>
+#include <cstdlib>
+#include <pthread.h>
+#include <pthread-l4.h>
 
 #include <l4/re/env>
 #include <l4/re/namespace>
@@ -26,10 +29,66 @@
 
 #include <l4/ds18b20/ds18b20.h>
 #include <l4/turingos/temp_proto.h>
+#include <l4/turingos/rt_policy.h>
+#include <l4/turingos/rt_resource.h>
+#include <l4/turingos/rt_sensor.h>
+#ifdef TURINGOS_TEST_RECOVERY
+#include "fault.h"
+#endif
 
 namespace {
 
 enum { DS18B20_GPIO_PIN = 4 };
+
+int simulated_temperature()
+{
+  // Both the ordinary RPC and the real-time worker observe the same
+  // synthetic device. There is no shared mutable conversion state.
+  return 2500 + int((l4_kip_clock(l4re_kip()) / 50000) % 101) - 50;
+}
+
+// This endpoint exists only in the virt control composition. Do not run
+// a physical 1-wire conversion on the time-limited request path.
+void *sample_worker(void *)
+{
+  using namespace Rt;
+  Client c(L4Re::Env::env()->get_cap<void>("rt_temp").cap());
+  Resource<1> sessions;
+  sessions.prepare();
+  if (c.join(pthread_l4_cap(pthread_self()), now_us() + 1000000)
+      || !sessions.set_instance(c.instance())) exit(1);
+  constexpr Time Lease_us = 500000;
+#ifdef TURINGOS_TEST_RECOVERY
+  Recovery::origin(__builtin_frame_address(0));
+  Recovery::Fault fault;
+#endif
+  for (;;) {
+    Message m{};
+    int rc = c.receive(m, sessions.next_expiry(now_us() + Lease_us));
+    Time now = now_us();
+    sessions.expire(now);
+    if (rc == ETIMEDOUT) continue;
+    if (rc) exit(1);
+    unsigned peer = m.sender;
+    if (m.data == command(Io::Open)) sessions.disconnect(peer);
+    rc = sessions.serve(peer, m.data, [&] {
+      // Return the priority actually applied by the broker alongside the
+      // simulated centidegree measurement. Bit 16 identifies simulation.
+      return int(Sensor::pack(simulated_temperature(), m.priority));
+    }, [&](int value) {
+#ifdef TURINGOS_TEST_RECOVERY
+      fault.before_reply(c, m, value);
+#endif
+      // Consume even an expired server slot. rtmgr checks the original
+      // sender's deadline before it can deliver any payload.
+      return c.reply(unsigned(value), now_us() + 20000);
+    }, now + Lease_us);
+#ifdef TURINGOS_TEST_RECOVERY
+    fault.replied(c, m, rc);
+#endif
+    if (rc && rc != ETIMEDOUT) exit(1);
+  }
+}
 
 class Temp_impl : public L4::Epiface_t<Temp_impl, Temp_svr>
 {
@@ -50,11 +109,7 @@ public:
 
     /* Simulated: no real sensor.  Drift a synthetic value a little so repeated
      * reads change — purely to exercise the IPC round-trip. */
-    static int t = 2500;
-    t += (int)(l4_kip_clock(l4re_kip()) % 7) - 3;
-    if (t < 1500) t = 1500;
-    if (t > 3500) t = 3500;
-    c100  = t;
+    c100  = simulated_temperature();
     flags = 1;                           // simulated
     return L4_EOK;
   }
@@ -114,6 +169,10 @@ int main()
   else
     printf("[ds18b20-server] WARN: 'dev' registry unavailable — not discoverable\n");
 
+  if (L4Re::Env::env()->get_cap<void>("rt_temp").is_valid()) {
+    pthread_t worker;
+    if (sensor || pthread_create(&worker, nullptr, sample_worker, nullptr)) return 1;
+  }
   server.loop();
   return 0;
 }

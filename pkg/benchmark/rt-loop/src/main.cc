@@ -6,7 +6,13 @@
 #include <l4/sys/rcv_endpoint.h>
 #include <l4/sys/thread.h>
 #include <l4/turingos/rt_status.h>
+#include <l4/turingos/rt_policy.h>
+#include <l4/turingos/rt_resource.h>
+#include <l4/turingos/rt_sensor.h>
 #include <cstring>
+#ifdef TURINGOS_TEST_RECOVERY
+#include "observe.h"
+#endif
 
 namespace {
 constexpr unsigned Timer_samples = 50, Gpio_samples = 1000;
@@ -14,7 +20,74 @@ constexpr unsigned Request = 1, Response = 2;
 constexpr unsigned Payload = 64 / sizeof(l4_umword_t);
 using Clock = unsigned long long;
 
-unsigned prepare(unsigned priority, bool dedicated = false)
+// A missing or expired sensor sample suppresses this cycle's output. Only
+// the next release may reopen a stale handle. Never replay a failed request.
+class Sensor {
+  Rt::Client client{L4Re::Env::env()->get_cap<void>("rt_sensor").cap()};
+  unsigned token = 0;
+  Clock unavailable_since = 0;
+
+  unsigned read(Clock until, Rt_status::Sample &s)
+  {
+    unsigned value = 0;
+    if (!token) {
+      if (client.send(Rt::command(Rt::Io::Open), value, until)
+          || !value || value > 0xffffff || !(value >> 12)) return 0;
+      token = value;
+    }
+    int rc = client.send(Rt::command(Rt::Io::Read, token), value, until);
+    if (rc) {
+#ifdef TURINGOS_TEST_RECOVERY
+      if (rc == ETIMEDOUT || rc == ECONNRESET)
+        printf("RT_READ_LOST instance=%u rc=%d at_us=%llu\n", token >> 12, rc,
+               (unsigned long long)Rt::now_us());
+#endif
+      return 0;
+    }
+    if (int(value) == -EBADF) {
+      token = 0;
+      ++s.stale_handles;
+      return 0;
+    }
+    return value;
+  }
+
+public:
+  void join()
+  {
+    if (client.join(pthread_l4_cap(pthread_self()), Rt::now_us() + 2000000))
+      Bench::fail("sensor admission");
+  }
+
+  unsigned sample(Clock release, Rt_status::Sample &s)
+  {
+    Clock start = Rt::now_us();
+    Clock until = release + Rt::Sensor::Deadline_us;
+    unsigned data = start < until ? read(until, s) : 0;
+    auto finish = Rt::now_us();
+    if (finish - start > s.device_max_us) s.device_max_us = finish - start;
+    if (!Rt::Sensor::valid(data) || finish >= until) {
+      ++s.unavailable;
+      if (!unavailable_since) unavailable_since = start;
+      return 0;
+    }
+    ++s.device_reads;
+    if (s.instance && s.instance != (token >> 12) && unavailable_since) {
+      Clock elapsed = finish - unavailable_since;
+      s.recovery_us = elapsed > UINT32_MAX ? UINT32_MAX : elapsed;
+#ifdef TURINGOS_TEST_RECOVERY
+      printf("RT_RESUME instance=%u stale=%u gap_us=%u at_us=%llu\n",
+             token >> 12, s.stale_handles, s.recovery_us, finish);
+#endif
+    }
+    unavailable_since = 0;
+    s.instance = token >> 12;
+    s.device_priority = Rt::Sensor::priority(data);
+    return Rt::Sensor::value(data);
+  }
+};
+
+unsigned prepare(unsigned priority, bool check_isolation = false)
 {
   auto env = L4Re::Env::env();
   L4Re::Mem_alloc::Stats stats{};
@@ -22,10 +95,10 @@ unsigned prepare(unsigned priority, bool dedicated = false)
   if (!allowed || (allowed & (allowed - 1)) || env->mem_alloc()->info(stats)
       || stats.quota != 2 * 1024 * 1024) Bench::fail("resource domain");
   unsigned const cpu = __builtin_ctzl(allowed);
-  if (dedicated) {
+  if (check_isolation) {
     auto outside = l4_sched_param(priority);
-    outside.affinity = l4_sched_cpu_set(0, 0, 1);
-    if (!cpu || l4_error(env->scheduler()->run_thread(env->main_thread(), outside)) != -L4_EINVAL
+    outside.affinity = l4_sched_cpu_set(cpu ^ 1u, 0, 1);
+    if (cpu > 1 || l4_error(env->scheduler()->run_thread(env->main_thread(), outside)) != -L4_EINVAL
         || env->get_cap<void>("netd").is_valid() || env->get_cap<void>("ext4").is_valid()
         || env->get_cap<void>("spawnd").is_valid() || env->get_cap<void>("vbus").is_valid())
       Bench::fail("control isolation");
@@ -37,9 +110,12 @@ unsigned prepare(unsigned priority, bool dedicated = false)
   return cpu;
 }
 
-// A zero count selects continuous operation on a dedicated application CPU.
+// A zero count selects continuous operation on the configured CPU.
 int controller(l4_cap_idx_t gate, unsigned count)
 {
+#ifdef TURINGOS_TEST_RECOVERY
+  Recovery::origin(__builtin_frame_address(0));
+#endif
   prepare(81, count == 0);
   auto u = l4_utcb();
   if (l4_error(l4_rcv_ep_bind_thread(gate, pthread_l4_cap(pthread_self()), 4)))
@@ -53,29 +129,36 @@ int controller(l4_cap_idx_t gate, unsigned count)
       Bench::fail("control request");
     // Verify the whole request and return the commanded output state.
     auto mr = l4_utcb_mr_u(u)->mr;
-    for (unsigned i = 1; i < Payload; ++i)
+    unsigned sample = count ? 1 : mr[1];
+    if (!count && sample && (sample < 2450 || sample > 2550)) Bench::fail("sensor payload");
+    for (unsigned i = count ? 1 : 2; i < Payload; ++i)
       if (mr[i] != (seq ^ i)) Bench::fail("payload");
-    mr[1] = seq & 1;
+    mr[1] = sample ? seq & 1 : 0;
     if (l4_msgtag_has_error(l4_ipc_reply(L4_INVALID_CAP, u,
                              l4_msgtag(Response, 2, 0, 0), L4_IPC_BOTH_TIMEOUT_0)))
       Bench::fail("control reply");
+#ifdef TURINGOS_TEST_RECOVERY
+    if (!count) Recovery::observe("control", 85, 115);
+#endif
     if (count && seq == count) break;
   }
   return 0;
 }
 
-bool call(l4_cap_idx_t gate, unsigned seq, Clock deadline_us)
+bool call(l4_cap_idx_t gate, unsigned seq, Clock deadline_us, unsigned sample = ~0u)
 {
   auto u = l4_utcb();
   auto mr = l4_utcb_mr_u(u)->mr;
   for (unsigned i = 0; i < Payload; ++i) mr[i] = seq ^ i;
+  if (sample != ~0u) mr[1] = sample;
   auto now = Bench::now_ns() / 1000;
   if (now >= deadline_us) return false;
   auto timeout = l4_timeout(l4_timeout_from_us(deadline_us - now),
                             l4_timeout_abs_u(deadline_us, 0, u));
   auto tag = l4_ipc_call(gate, u, l4_msgtag(Request, Payload, 0, 0), timeout);
   return !l4_msgtag_has_error(tag) && tag.label() == Response && tag.words() == 2
-         && mr[0] == seq && mr[1] == (seq & 1) && Bench::now_ns() <= deadline_us * 1000;
+         && mr[0] == seq && mr[1] == (sample ? seq & 1 : 0)
+         && Bench::now_ns() <= deadline_us * 1000;
 }
 
 Rt_status::Page *status_page()
@@ -92,9 +175,15 @@ Rt_status::Page *status_page()
 
 int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
 {
+#ifdef TURINGOS_TEST_RECOVERY
+  Recovery::origin(__builtin_frame_address(0));
+#endif
   unsigned const cpu = prepare(80, page != nullptr);
   Gpio gpio;
-  if (!call(gate, 0, Bench::now_ns() / 1000 + 2000000)) Bench::fail("warmup");
+  Sensor sensor;
+  if (page) sensor.join();
+  if (!call(gate, 0, Bench::now_ns() / 1000 + 2000000, page ? 0u : ~0u))
+    Bench::fail("warmup");
   unsigned const period = hardware ? 10000 : Rt_status::Period_us;
   unsigned const budget = hardware ? 2000 : Rt_status::Deadline_us;
   unsigned const count = hardware ? Gpio_samples : Timer_samples;
@@ -119,7 +208,8 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
       release = Bench::now_ns() / 1000; // IRQ delivery, not the external edge
     } else Bench::sleep_until_us(release);
     Clock send = Bench::now_ns();
-    if (!call(gate, seq, release + budget)) break;
+    unsigned sample = page ? sensor.sample(release, status) : ~0u;
+    if (!call(gate, seq, release + budget, sample)) break;
     if (hardware) gpio.set(seq & 1);
     Clock finish = Bench::now_ns();
     total_rpc += finish - send;
@@ -129,11 +219,21 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
     ++completed;
     if (page) {
       status.completed = completed;
+      // call() has checked the controller's actual reply against this state.
+      status.sample_valid = sample != 0;
+      status.output = sample ? seq & 1 : 0;
       status.last_ns = elapsed;
       status.max_ns = worst;
       status.sum_ns += elapsed;
       status.updated_ns = finish;
       page->publish(status);
+#ifdef TURINGOS_TEST_RECOVERY
+      Recovery::observe("input", 85, 115);
+      if (seq == 125)
+        printf("RT_RECOVERY samples=%u reads=%u fallback=%u stale=%u instance=%u max_ns=%u\n",
+               completed, status.device_reads, status.unavailable, status.stale_handles,
+               status.instance, status.max_ns);
+#endif
     }
   }
   // The continuous demo exits only on failure. Never replay a late action.

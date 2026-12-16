@@ -32,36 +32,53 @@ def prepare(work):
     return disk
 
 
-def snapshot(child):
+def snapshot(child, cpu):
     child.sendline("run rtstat")
-    if child.expect([r"RT_STATUS RUNNING cpu=1 samples=(\d+) last_ns=(\d+) max_ns=(\d+) "
-                     r"sum_ns=(\d+) age_us=(\d+) ro=1", r"run: (?:task exited|failed to start)"]):
+    if child.expect([rf"RT_STATUS RUNNING cpu={cpu} samples=(\d+) last_ns=(\d+) max_ns=(\d+) "
+                     r"sum_ns=(\d+) age_us=(\d+) ro=1 reads=(\d+) unavailable=(\d+) "
+                     r"stale_handles=(\d+) instance=(\d+) priority=(\d+) device_max_us=(\d+) "
+                     r"valid=([01]) output=([01]) recovery_us=(\d+)(?=\D)",
+                     r"run: (?:task exited|failed to start)"]):
         raise RuntimeError(f"no live read-only RT status\n{child.before[-900:]}")
-    count, last, maximum, total, age = map(int, child.match.groups())
+    (count, last, maximum, total, age, reads, missing, stale, instance, priority,
+     device_max, valid, output, recovery) = map(int, child.match.groups())
     child.expect_exact("run: task exited with code: 0")
     child.expect_exact("turingos>")
     if not (count and 0 < last <= maximum <= 40_000_000 and maximum <= total
             and age <= 150_000):
         raise RuntimeError("invalid RT measurement")
-    return count, total, maximum
+    if reads + missing != count or (reads and (priority != 80 or not instance or not device_max)):
+        raise RuntimeError("invalid device accounting or inherited priority")
+    if output != (count & valid) or (instance > 1 and not recovery):
+        raise RuntimeError("invalid control output or missing recovery measurement")
+    print(f"temp0 instance={instance} priority={priority} reads={reads} missing={missing} "
+          f"stale={stale} device_max_us={device_max} recovery_us={recovery}", flush=True)
+    return count, total, maximum, reads, missing, stale, instance
 
 
 def interval(label, start, end, minimum):
     count, elapsed = end[0] - start[0], end[1] - start[1]
     if count < minimum or not 0 < elapsed <= count * end[2] or end[2] < start[2]:
         raise RuntimeError(f"invalid control progress during {label}: {start} -> {end}")
+    if end[3] <= start[3]:
+        raise RuntimeError(f"temperature service made no progress during {label}")
     print(f"PASS control {label} samples={count} mean_ns={elapsed // count} "
           f"boot_max_ns={end[2]}", flush=True)
 
 
-def boot(work, disk, kernel, control, second=False):
+def boot(work, disk, kernel, cpu, second=False):
+    control = cpu is not None
+    display = ["-device", "ramfb", "-fw_cfg", "name=opt/org.l4re/fb_res,string=800x600",
+               "-device", "virtio-keyboard-device,bus=virtio-mmio-bus.3",
+               "-device", "virtio-tablet-device,bus=virtio-mmio-bus.4"] if control else []
     child = pexpect.spawn("qemu-system-arm", [
-        "-M", "virt", "-cpu", "cortex-a15", "-smp", "2", "-m", "48M",
+        "-M", "virt", "-cpu", "cortex-a15", "-smp", "2", "-m", "64M" if control else "48M",
         "-display", "none", "-monitor", "none", "-serial", "stdio", "-kernel", kernel,
         "-drive", f"if=none,id=d,file={disk},format=raw",
         "-device", "virtio-blk-device,drive=d,bus=virtio-mmio-bus.1",
         "-netdev", "user,id=n,guestfwd=tcp:10.0.2.100:9000-cmd:/bin/cat",
         "-device", "virtio-net-device,netdev=n,bus=virtio-mmio-bus.0",
+        *display,
     ], encoding="utf-8", codec_errors="replace", timeout=30)
 
     def command(line, *patterns):
@@ -80,7 +97,7 @@ def boot(work, disk, kernel, control, second=False):
             child.sendline("12345678")
             child.expect_exact("turingos>")
             if control:
-                start = snapshot(child)
+                start = snapshot(child, cpu)
             if second:
                 command("run app run calc", r"run: task exited with code: 7")
                 command("app install calc v2 /ext4/nine.wasm", "installed calc v2")
@@ -89,20 +106,40 @@ def boot(work, disk, kernel, control, second=False):
                 command("run app run calc", r"run: task exited with code: 7")
                 command("cat /tmp/first", r"No such file")
                 if control:
-                    interval("reboot", start, snapshot(child), 1)
+                    interval("reboot", start, snapshot(child, cpu), 1)
                 return
             if control:
                 time.sleep(1.2)
-                idle = snapshot(child)
+                idle = snapshot(child, cpu)
                 interval("idle", start, idle, 10)
                 command("exectest --cpu-load", "LOAD PASS cpu=0 duration_ms=2000")
-                loaded = snapshot(child)
+                loaded = snapshot(child, cpu)
                 interval("CPU load", idle, loaded, 39)
+                child.sendline("run lvgl-desktop &")
+                child.expect_exact("lvgl-desktop: UI loop running")
+                time.sleep(1.2)
+                loaded_before_desktop = loaded
+                loaded = snapshot(child, cpu)
+                interval("desktop", loaded_before_desktop, loaded, 10)
             command("temp", r"[0-9]+\.[0-9]+ °C")
-            child.sendline("svc restart temp0")
-            child.expect(r"temp0 stopped")
-            child.expect(r"registered as dev/temp0")
-            command("temp", r"[0-9]+\.[0-9]+ °C")
+            for _ in range(2 if control else 1):
+                requested = time.monotonic_ns()
+                child.sendline("svc restart temp0")
+                child.expect(r"temp0 stopped")
+                stopped = time.monotonic_ns()
+                child.expect(r"registered as dev/temp0")
+                registered = time.monotonic_ns()
+                command("temp", r"[0-9]+\.[0-9]+ °C")
+                if control:
+                    time.sleep(0.35)
+                    resumed = snapshot(child, cpu)
+                    if not (resumed[6] == loaded[6] + 1 and resumed[5] == loaded[5] + 1
+                            and resumed[4] > loaded[4] and resumed[3] > loaded[3]):
+                        raise RuntimeError(f"stale session or missing recovery: {loaded} -> {resumed}")
+                    print("PASS temp0 restart, stale handle rejected, output resumed "
+                          f"host_stop_ms={(stopped-requested)//1000000} "
+                          f"host_register_ms={(registered-stopped)//1000000}", flush=True)
+                    loaded = resumed
             command("help", r"ROM programs:", r"wasm-run")
             command("tmpfstest", r"tmpfstest: PASS")
             command("echo 'pipe one'|cat|cat >/tmp/first", r"op_release: freed handle for '/first'")
@@ -114,15 +151,16 @@ def boot(work, disk, kernel, control, second=False):
             command("netcat 10.0.2.100 9000 probe", r"netcat: recv 5 bytes: probe")
             child.sendline("exectest --pipe-bench")
             child.expect(r"PIPE PASS bytes=65536 Bps=(\d+) max_ns=(\d+) cpu_us=(-?\d+)")
-            rate, worst, cpu = map(int, child.match.groups())
-            print(f"pipe 65536 bytes Bps={rate} max_ns={worst} client_cpu_us={cpu}", flush=True)
+            rate, worst, client_cpu_us = map(int, child.match.groups())
+            print(f"pipe 65536 bytes Bps={rate} max_ns={worst} client_cpu_us={client_cpu_us}", flush=True)
             if (rate < int(os.getenv("PIPE_MIN_BPS", 131072)) or worst <= 0
                     or worst > int(os.getenv("PIPE_MAX_NS", 100_000_000))
-                    or not 0 <= cpu <= int(os.getenv("PIPE_MAX_CPU_US", 500000))):
+                    or not 0 <= client_cpu_us <= int(os.getenv("PIPE_MAX_CPU_US", 500000))):
                 raise RuntimeError("pipe performance gate failed")
             child.expect_exact("turingos>")
             command("exectest --limits", "LIMITS PASS cpu=0 memory=12MiB oversized=denied")
-            command("exectest --caps", "netd=0 data=0 ext4=0 tmp=0 authd=0 rt_status=0 control=0")
+            command("exectest --caps", "netd=0 data=0 ext4=0 tmp=0 authd=0 rt_status=0 control=0 "
+                    "rt_temp=0 rt_sensor=0 reset_temp=0")
             command("app install logger v1 /rom/exectest data", "installed logger v1")
             command("run app run logger --caps /data/log", "netd=0 data=1 ext4=0 tmp=0 authd=0",
                     r"run: task exited with code: 0")
@@ -140,7 +178,7 @@ def boot(work, disk, kernel, control, second=False):
             command("app rollback calc", "rolled back calc to v1")
             command("app status calc", r"calc v1 wasm permissions=none")
             if control:
-                interval("services", loaded, snapshot(child), 10)
+                interval("services", loaded, snapshot(child, cpu), 10)
         except (pexpect.EOF, pexpect.TIMEOUT):
             log.flush()
             raise RuntimeError(f"guest did not produce expected output\n{child.before[-2500:]}") from None
@@ -150,18 +188,20 @@ def boot(work, disk, kernel, control, second=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--entry", choices=["native-shell", "control-demo"], default="native-shell")
+    cpus = {"native-shell": None, "control-demo": 1, "control-shared": 0}
+    parser.add_argument("--entry", choices=cpus, default="native-shell")
     entry = parser.parse_args().entry
     kernel = image(entry)
-    control = entry == "control-demo"
+    cpu = cpus[entry]
     with tempfile.TemporaryDirectory(prefix="turingos-services-") as directory:
         work = Path(directory)
         disk = prepare(work)
-        boot(work, disk, kernel, control)
-        boot(work, disk, kernel, control, second=True)
+        boot(work, disk, kernel, cpu)
+        boot(work, disk, kernel, cpu, second=True)
         result = subprocess.run(["debugfs", "-R", "cat /copy.txt", disk], check=True, capture_output=True)
         assert hashlib.sha256(result.stdout).digest() == hashlib.sha256((work / "large.txt").read_bytes()).digest()
-        if re.search(r"unhandled .*page fault|FATAL: Fatal signal|\[benchmark\] FAIL|lua error:",
+        if re.search(r"unhandled .*page fault|FATAL: Fatal signal|\[benchmark\] FAIL|lua error:|"
+                     r"Out of memory requesting|pipeline launch or redirection failed|RTMGR FAIL",
                      (work / "serial.log").read_text()):
             raise RuntimeError("guest fault during service regression")
         print("PASS reboot, persistent rollback, volatile tmp, exact 16 KiB pipe transfer")

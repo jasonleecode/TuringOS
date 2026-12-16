@@ -99,7 +99,8 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && !strcmp(argv[1], "--caps")) {
         auto env = L4Re::Env::env();
-        for (auto name : {"netd", "data", "ext4", "tmp", "authd", "rt_status", "control"})
+        for (auto name : {"netd", "data", "ext4", "tmp", "authd", "rt_status", "control",
+                          "rt_temp", "rt_sensor", "reset_temp"})
             printf("%s=%d ",name,env->get_cap<void>(name).is_valid());
         puts("");
         if (argc == 3) {

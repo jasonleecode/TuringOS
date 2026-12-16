@@ -1,2 +1,2 @@
-requires: stdlibs libstdc++ libio-vbus l4util turingos-interfaces
+requires: stdlibs libstdc++ libio-vbus l4util turingos-interfaces libpthread
 provides: ds18b20

@@ -2,10 +2,12 @@
 #include "../../bench_runtime.h"
 #include <l4/re/rm>
 #include <l4/re/util/unique_cap>
+#include <l4/re/util/cap_alloc>
 #include <l4/sys/icu>
 #include <l4/sys/irq>
 #include <l4/vbus/vbus>
 #include <l4/vbus/vbus.h>
+#include <cstdint>
 
 void test_irq()
 {
@@ -60,7 +62,25 @@ void test_irq()
       && l4_error(l4_rcv_ep_bind_thread(sample.cap(), env->main_thread().cap(), 8)))
     Bench::fail("RTC sample gate");
   unsigned seconds = 0;
+  L4::Reply_cap pending;
+  unsigned long long id = 0;
   rtc[Clear] = 1;
+  if (sample.is_valid()) {
+    // Arm the first alarm for this request. Save its one-shot reply
+    // capability explicitly across the intervening IRQ receive.
+    pending = L4Re::Util::reply_cap_alloc.alloc();
+    if (!pending) Bench::fail("RTC reply slot");
+    auto u = l4_utcb();
+    auto timeout = l4_timeout_from_us(2500000);
+    l4_umword_t label;
+    auto request = l4_ipc(pending.get().cap(), u, L4_SYSF_WAIT, 0, l4_msgtag_t{},
+                          &label, l4_timeout(L4_IPC_TIMEOUT_NEVER, timeout));
+    if (l4_msgtag_has_error(request) || label != 8 || request.label() != 1
+        || request.words() != 2 || request.items()) Bench::fail("RTC sample request");
+    auto mr = l4_utcb_mr_u(u)->mr;
+    id = uint32_t(mr[0]) | (uint64_t(mr[1]) << 32);
+    if (!id) Bench::fail("RTC empty request ID");
+  }
   rtc[Mask] = 1;
   for (unsigned i = 0; i < 3; ++i) {
     rtc[Match] = rtc[Data] + 1;
@@ -73,18 +93,18 @@ void test_irq()
     if (rtc[Pending] & 1) Bench::fail("RTC ack");
     // The line stays masked until the next irq_receive. Only the service
     // experiment has the capability to request the first alarm sample.
-    if (!i && sample.is_valid()) {
-      l4_umword_t label;
-      auto request = l4_ipc_wait(l4_utcb(), &label, l4_timeout(t, t));
-      if (l4_msgtag_has_error(request) || label != 8 || request.label() != 1
-          || request.words() || request.items()) Bench::fail("RTC sample request");
-      l4_utcb_mr_u(l4_utcb())->mr[0] = seconds;
-      auto result = l4_ipc_reply(L4_INVALID_CAP, l4_utcb(), l4_msgtag(2, 1, 0, 0),
-                                 L4_IPC_BOTH_TIMEOUT_0);
-      if (l4_msgtag_has_error(result)) Bench::fail("RTC sample reply");
+    if (!i && pending) {
+      auto ack = Bench::now_ns() / 1000;
+      auto mr = l4_utcb_mr_u(l4_utcb())->mr;
+      mr[0] = seconds;
+      mr[1] = uint32_t(id);
+      mr[2] = uint32_t(id >> 32);
+      mr[3] = uint32_t(ack);
+      mr[4] = uint32_t(ack >> 32);
+      if (pending.reply(l4_msgtag(2, 5, 0, 0), l4_utcb())) Bench::fail("RTC sample reply");
     }
   }
   rtc[Mask] = 0;
-  if (sample.is_valid()) printf("RT_ALARM PASS seconds=%u\n", seconds);
+  if (sample.is_valid()) printf("RT_ALARM PASS seconds=%u id=%llu\n", seconds, id);
   puts("RT_IRQ PASS cpu=1 alarms=3 outside_denied=1");
 }

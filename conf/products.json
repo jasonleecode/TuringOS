@@ -83,7 +83,25 @@
     "board": "virt",
     "extends": "native-shell",
     "packages": [
+      "rtmgr",
       "benchmark/rt-loop"
+    ]
+  },
+  "control-shared": {
+    "profile": "dev",
+    "board": "virt",
+    "extends": "native-shell",
+    "packages": [
+      "rtmgr",
+      "benchmark/rt-loop"
+    ]
+  },
+  "control-recovery": {
+    "profile": "dev",
+    "board": "virt",
+    "extends": "native-shell",
+    "packages": [
+      "benchmark/rt-recovery"
     ]
   },
   "uart-test": {

@@ -152,16 +152,18 @@ struct Budget {
 
 struct Actor {
   unsigned base = 0, effective = 0, server = None, locks = 0;
-  unsigned cpu = 0, quantum = 0, pool = 0;
+  unsigned cpu = 0, quantum = 0, pool = 0, migration_mask = 0;
   // One outstanding request per private gate. Keep an expired server slot
   // until its matching reply so late replies cannot hit a newer request.
   enum State { Idle, Queued, Selected } state = Idle;
   unsigned serving = None, message_priority = 0, payload = 0;
   Time listening = 0;
   bool active = false, retired = false;
+  bool supervised = false;
+  unsigned generation = 0;
   Budget budget{};
   unsigned dependency = None, waiting = Locks;
-  Time deadline = 0, order = 0, parked_until = 0;
+  Time deadline = 0, order = 0, parked_until = 0, submitted = 0;
 
   unsigned priority() const
   { return budget.low ? 1 : (message_priority ? message_priority : base); }
@@ -179,7 +181,7 @@ struct Actor {
     gate[n] = 0;
     unsigned target = 0;
     unsigned *fields[] = {&base, &target, &locks, &budget.limit, &budget.period,
-                          &cpu, &quantum, &budget.mode, &budget.reserve, &pool};
+                          &cpu, &quantum, &budget.mode, &budget.reserve, &pool, &migration_mask};
     n = 0;
     for (auto field : fields) {
       if (!*s) break;
@@ -197,6 +199,22 @@ struct Actor {
     if (target > count || pool > Clients || !budget.valid(quantum)) return false;
     server = target ? target - 1 : None;
     return true;
+  }
+
+  bool may_migrate(unsigned target) const
+  { return target < sizeof(migration_mask) * CHAR_BIT && (migration_mask & (1u << target)); }
+
+  int activate(unsigned previous)
+  {
+    if (active) return EALREADY;
+    if (previous) return ESTALE;
+    if (supervised) {
+      if (generation >= 0xfff) return EOVERFLOW;
+      ++generation;
+    } else if (retired) return ECONNRESET;
+    active = true;
+    retired = false;
+    return 0;
   }
 
   void cancel()
@@ -227,9 +245,23 @@ class Policy {
     return target == i || (actor[target].pool && actor[target].pool == actor[i].pool);
   }
 
+  // An inherited boost cannot restore a depleted budget, even when the
+  // receiver itself is runnable only after an upstream lock is released.
+  bool blocked_until_grant(unsigned id, Time until) const
+  {
+    for (unsigned depth = 0; id != None && depth < Clients; ++depth) {
+      auto const &a = actor[id];
+      if (a.budget.kernel() && a.budget.low && a.budget.next >= until) return true;
+      // The intermediate wait can expire independently of the owner.
+      if (a.deadline < until) break;
+      id = a.dependency;
+    }
+    return false;
+  }
+
   // Only brokered messages may move to another worker. Explicit Begin
   // still names the exact receiver of the application's own IPC.
-  int route(unsigned id, unsigned &best) const
+  int route(unsigned id, unsigned &best, Time until) const
   {
     unsigned target = actor[id].server;
     if (target == None) return EPERM;
@@ -244,6 +276,12 @@ class Policy {
         continue;
       }
       if (cycle(id, i)) { cyclic = true; continue; }
+      // Do not accept a deadline that already precedes the next grant
+      // of a known depleted receiver. A different pool member may qualify.
+      if (blocked_until_grant(i, until)) {
+        unavailable = true;
+        continue;
+      }
       unsigned rank = s.listening ? 0 : 1;
       if (s.serving != None || s.dependency != None || s.parked_until) ++rank;
       for (auto const &peer : actor)
@@ -278,6 +316,25 @@ public:
   Actor actor[Clients]{};
   Policy() { for (auto &id : owner) id = None; }
 
+  // The kernel can demote a running worker between manager calls. Refresh
+  // only candidates and the dependencies which can block this submission.
+  unsigned admission_budgets(unsigned id, Time until) const
+  {
+    unsigned target = actor[id].server, mask = 0;
+    if (target == None) return 0;
+    for (unsigned i = 0; i < Clients; ++i) {
+      if (!member(target, i) || !actor[i].active) continue;
+      unsigned peer = i;
+      for (unsigned depth = 0; peer != None && depth < Clients; ++depth) {
+        auto const &a = actor[peer];
+        if (a.budget.kernel() && a.budget.next >= until) mask |= 1u << peer;
+        if (a.deadline < until) break;
+        peer = a.dependency;
+      }
+    }
+    return mask;
+  }
+
   // Zero means wait indefinitely for IPC. Only budgeted, active clients
   // require regular sampling. Parked clients cannot consume CPU until reply.
   Time next_event(Time tick) const
@@ -308,6 +365,22 @@ public:
       if (a.serving != None && (actor[a.serving].state != Actor::Selected
           || actor[a.serving].dependency != i))
         a.message_priority = 0;
+    }
+    for (unsigned i = 0; i < Clients; ++i) {
+      auto &a = actor[i];
+      // A nested send carries the sender's current message priority. If
+      // an outer call expired, its old value must not remain copied into
+      // downstream receivers. Follow only live, delivered messages, never
+      // temporary boosts from queued callers or lock waiters.
+      unsigned source = i;
+      for (unsigned depth = 0; depth < Clients; ++depth) {
+        unsigned from = actor[source].serving;
+        if (from == None || actor[from].state != Actor::Selected
+            || actor[from].dependency != source) break;
+        source = from;
+        if (actor[source].budget.low) break;
+      }
+      if (source != i) a.message_priority = actor[source].priority();
       a.effective = a.priority();
     }
     // Always rebuild from the base. This also revokes transitive boosts on
@@ -363,12 +436,14 @@ public:
 
   int submit(unsigned id, unsigned data, Time now, Time until)
   {
+    if (until <= now) return ETIMEDOUT;
     unsigned target;
-    int rc = route(id, target);
+    int rc = route(id, target, until);
     if (rc) return rc;
     rc = wait(id, target, Locks, now, until);
     if (rc) return rc;
     actor[id].state = Actor::Queued;
+    actor[id].submitted = now;
     actor[id].payload = data;
     return EINPROGRESS;
   }
@@ -386,6 +461,7 @@ public:
     for (unsigned i = 0; i < Clients; ++i) {
       auto const &a = actor[i];
       if (a.state != Actor::Queued || !member(a.server, server) || cycle(i, server)) continue;
+      if (blocked_until_grant(server, a.deadline)) continue;
       if (best == None || a.effective > actor[best].effective
           || (a.effective == actor[best].effective && a.order < actor[best].order))
         best = i;
@@ -468,6 +544,16 @@ public:
     return 0;
   }
 
+  // The single dispatcher processes no further commands between the
+  // acknowledgment and the handoff. Losing the acknowledgment must leave
+  // the caller as owner, otherwise its TLS cleanup could poison a new owner.
+  template<class Ack, class Deliver>
+  void release(unsigned id, unsigned m, Time now, Ack ack, Deliver deliver)
+  {
+    if (m >= Locks || owner[m] != id) { ack(EPERM); return; }
+    if (ack(0)) unlock(id, m, now, deliver);
+  }
+
   // A departing server must never leave a queued sender or a lock owner
   // behind. The pthread backend publishes recovery state before this call.
   template<class Deliver, class Reject>
@@ -484,7 +570,7 @@ public:
       auto &peer = actor[i];
       if (peer.dependency != id || peer.waiting != Locks) continue;
       unsigned target;
-      if (peer.state == Actor::Queued && peer.deadline > now && !route(i, target)) {
+      if (peer.state == Actor::Queued && peer.deadline > now && !route(i, target, peer.deadline)) {
         peer.dependency = target;
         continue;
       }

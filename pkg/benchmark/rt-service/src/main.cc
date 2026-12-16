@@ -10,6 +10,8 @@
 #include <atomic>
 #include <cstring>
 
+void test_handoff();
+
 namespace {
 using namespace Rt;
 pthread_mutex_t lock, repair, discard;
@@ -51,6 +53,20 @@ void report(Trace const &t, unsigned cpu)
          cpu, t.count, t.overwritten_since(0));
 }
 
+void check_resume(Trace &t, unsigned cpu)
+{
+  Bench::sleep_until_us(now_us() + 400);
+  if (!t.capture(self())) Bench::fail("resume trace");
+  for (unsigned i = t.count; i; --i) {
+    auto const &e = t.events[i-1];
+    if (e.kind != Trace::In) continue;
+    if (e.cpu != cpu || e.priority != 65)
+      Bench::fail("wrong migration target", e.cpu * 1000 + e.priority);
+    return;
+  }
+  Bench::fail("missing resume");
+}
+
 void prefault()
 {
   volatile unsigned char stack[8192];
@@ -58,14 +74,75 @@ void prefault()
   (void)stack[0];
 }
 
-unsigned sample(Time until)
+timespec deadline_ms(unsigned ms)
+{
+  timespec t;
+  check(clock_gettime(CLOCK_REALTIME, &t), "clock");
+  t.tv_nsec += ms * 1000000L;
+  t.tv_sec += t.tv_nsec / 1000000000L;
+  t.tv_nsec %= 1000000000L;
+  return t;
+}
+
+// A separate private endpoint reproduces a stopped manager without adding
+// a fault injection operation to the real scheduling authority.
+std::atomic<unsigned> stall_phase{0};
+
+void *stalled_receiver(void *)
+{
+  check(l4_error(l4_rcv_ep_bind_thread(gate("receiver"), self(), 4)), "stall bind");
+  stall_phase = 1;
+  l4_umword_t label;
+  auto t = l4_timeout_from_us(1000000);
+  auto tag = l4_ipc_wait(l4_utcb(), &label, l4_timeout(t, t));
+  if (l4_msgtag_has_error(tag) || label != 4) Bench::fail("stall request");
+  stall_phase = 2;
+  Bench::sleep_until_us(now_us() + 100000);
+  tag = l4_ipc_reply(L4_INVALID_CAP, l4_utcb(), l4_msgtag(Protocol, 0, 0, 0),
+                     L4_IPC_BOTH_TIMEOUT_0);
+  if (!l4_msgtag_has_error(tag)) Bench::fail("late reply accepted");
+  return nullptr;
+}
+
+void test_stalled_manager()
+{
+  auto worker = Bench::start(stalled_receiver, nullptr);
+  auto until = end();
+  while (!stall_phase) {
+    if (now_us() > until) Bench::fail("stall startup");
+    Bench::sleep_until_us(now_us() + 500);
+  }
+  check(init_robust(&lock), "stall mutex");
+  check(bind_pthread(gate("stall")), "stall binding");
+  auto limit = deadline_ms(10);
+  auto start = now_us();
+  int rc = pthread_mutex_timedlock(&lock, &limit);
+  if (rc != ETIMEDOUT || stall_phase != 2) Bench::fail("stalled reply", rc);
+  limit = deadline_ms(10);
+  if (pthread_mutex_timedlock(&lock, &limit) != ETIMEDOUT)
+    Bench::fail("stalled send");
+  if (pthread_mutex_trylock(&lock) != EBUSY) Bench::fail("stalled trylock");
+  auto duration = now_us() - start;
+  if (duration >= 80000) Bench::fail("stall deadline", duration);
+  check(unbind_pthread(), "stall unbind");
+  check(pthread_mutex_destroy(&lock), "stall cleanup");
+  Bench::join(worker);
+  printf("RT_STALL PASS send=1 reply=1 try=1 elapsed_us=%llu\n", (unsigned long long)duration);
+}
+
+unsigned sample(Message const &m, Time &ack)
 {
   auto u = l4_utcb();
-  auto t = l4_timeout_abs_u(until, 2, u);
-  auto tag = l4_ipc_call(gate("sample"), u, l4_msgtag(1, 0, 0, 0), l4_timeout(t, t));
-  if (l4_msgtag_has_error(tag) || tag.label() != 2 || tag.words() != 1)
+  auto t = l4_timeout_abs_u(m.deadline, 2, u);
+  auto mr = l4_utcb_mr_u(u)->mr;
+  mr[0] = uint32_t(m.request);
+  mr[1] = uint32_t(m.request >> 32);
+  auto tag = l4_ipc_call(gate("sample"), u, l4_msgtag(1, 2, 0, 0), l4_timeout(t, t));
+  if (l4_msgtag_has_error(tag) || tag.label() != 2 || tag.words() != 5 || tag.items()
+      || (uint32_t(mr[1]) | (Time(mr[2]) << 32)) != m.request)
     Bench::fail("sample IPC");
-  return l4_utcb_mr_u(u)->mr[0];
+  ack = uint32_t(mr[3]) | (Time(mr[4]) << 32);
+  return mr[0];
 }
 
 void *owner(void *)
@@ -123,7 +200,10 @@ void recover()
   check(consistent(&repair), "recover");
   if (consistent(&repair) != EINVAL) Bench::fail("double repair");
   check(pthread_mutex_unlock(&repair), "unlock recovered");
-  check(pthread_mutex_trylock(&repair), "reuse recovered");
+  // Probe immediately after the confirmed release, before waiting on the
+  // RTC. No other thread can own this mutex at this point.
+  timespec expired{};
+  check(pthread_mutex_timedlock(&repair, &expired), "expired available");
   check(pthread_mutex_unlock(&repair), "release recovered");
   if (pthread_mutex_trylock(&discard) != EOWNERDEAD) Bench::fail("unclaimed lock");
   check(pthread_mutex_unlock(&discard), "discard");
@@ -158,10 +238,15 @@ void device(Client const &c)
   }
   check(c.join(self(), end()), "service admission");
   check(bind_pthread(gate("policy")), "service binding");
+  timespec expired{};
+  if (pthread_mutex_timedlock(&lock, &expired) != ETIMEDOUT) Bench::fail("expired busy");
   unsigned reads = 0, seconds = 0;
+  Time request = 0, queued = 0, received = 0, lock_start = 0, acquired = 0;
+  Time submitted = 0, ack = 0, replied = 0;
   for (unsigned n = 0; n < 6; ++n) {
     Message m{};
     check(c.receive(m, end()), "receive");
+    auto delivered = now_us();
     auto before = status(c).priority;
     if (n == 0 && before != 15) Bench::fail("lower server priority", before);
     int rc = sessions.serve(m.sender, m.data, [&]() {
@@ -177,9 +262,14 @@ void device(Client const &c)
         if (pthread_mutex_timedlock(&lock, &timeout) != ETIMEDOUT)
           Bench::fail("timed mutex");
         waiting = true;
+        lock_start = now_us();
       }
       check(pthread_mutex_lock(&lock), "read mutex");
       if (!reads++) {
+        acquired = now_us();
+        request = m.request;
+        queued = m.queued_us;
+        received = delivered;
         if (status(c).priority != 80) Bench::fail("busy service donation");
         capture(t1, 1, 80);
       }
@@ -188,17 +278,27 @@ void device(Client const &c)
       // across the two sessions so CI can compare both reads against the IRQ.
       if (reads == 1) {
         recover();
-        seconds = sample(m.deadline);
+        submitted = now_us();
+        seconds = sample(m, ack);
         if (!warm.capture(self())) Bench::fail("service fault baseline");
       }
       return int(seconds);
     }, [&](int value) { return c.reply(unsigned(value), end()); });
     check(rc, "reply");
+    if (request && !replied) replied = now_us();
   }
   if (!done.capture(self())) Bench::fail("service fault counter");
   auto faults = done.pager_faults - warm.pager_faults;
   if (faults) Bench::fail("steady service faults", faults);
   Bench::join(thread);
+  if (!request || received > lock_start || lock_start > acquired ||
+      acquired > submitted || submitted > ack || ack > replied)
+    Bench::fail("RTC request timeline");
+  printf("RT_IO_CHAIN PASS id=%llu queue_us=%llu lock_us=%llu irq_us=%llu "
+         "reply_us=%llu service_us=%llu\n", (unsigned long long)request,
+         (unsigned long long)queued, (unsigned long long)(acquired - lock_start),
+         (unsigned long long)(ack - submitted), (unsigned long long)(replied - ack),
+         (unsigned long long)(replied - received));
   printf("RT_SERVICE_MEMORY PASS initial=%u steady=%u\n", warm.pager_faults, faults);
   report(t1, 1);
   check(pthread_mutex_destroy(&lock), "destroy");
@@ -290,45 +390,90 @@ void reader(bool high)
   printf("RT_READER PASS priority=%u seconds=%u\n", high ? 80u : 15u, data);
 }
 
-void receive_at_65(Client const &server, unsigned expected)
+Message receive_at_65(Client const &server, unsigned expected)
 {
   Message m{};
   check(server.receive(m, end()), "pool receive");
   Kernel_budget k{};
   if (m.data != expected || !k.capture(self()) || k.priority != 65)
     Bench::fail("pool priority or payload", m.data);
+  return m;
 }
 
 std::atomic<bool> registered{false};
+constexpr unsigned Owner_limit = 10000, Owner_reserve = 1000;
+constexpr unsigned Owner_grant = Owner_limit - Owner_reserve;
+struct Chain {
+  Time id, queued, lock, depleted, refill, held, trace_read_ns;
+  unsigned used, overwritten;
+} chain{};
+std::atomic<bool> recorded{false};
 
 void *first_worker(void *)
 {
   Client first(gate("first"));
   check(first.join(self(), end()), "first admission");
   registered = true;
-  receive_at_65(first, 41);
-  check(first.lock(3, end()), "lost owner");
+  auto m = receive_at_65(first, 40);
+  Trace begin{}, moved{};
+  auto trace_start = Bench::now_ns();
+  if (!begin.capture(self())) Bench::fail("chain trace");
+  auto trace_read_ns = Bench::now_ns() - trace_start;
+  auto start = now_us();
+  check(first.lock(3, m.deadline), "budget owner");
+  auto acquired = now_us();
+  Kernel_budget before{}, k{};
+  auto work = now_us() + 1000;
+  while (now_us() < work) {}
+  if (!before.capture(self()) || !before.used) Bench::fail("migration baseline");
+  check(first.migrate(0, m.deadline), "migrate charged owner");
+  if (!k.capture(self()) || k.used < before.used || k.grants != before.grants)
+    Bench::fail("migration credit");
+  check_resume(moved, 0);
   // An outstanding request still donates priority while this worker owns
   // the lock. Neither the donation nor the lock may renew the CPU grant.
-  Kernel_budget k{};
   auto limit = now_us() + 150000;
   do {
     auto next = now_us() + 500;
     while (now_us() < next) {}
-    if (!k.capture(self()) || k.grant != 9600 || k.grants != 1)
+    if (!k.capture(self()) || k.grant != Owner_grant || k.grants != 1)
       Bench::fail("donation changed grant");
     if (now_us() > limit) Bench::fail("budget bypass");
   } while (k.priority != 1);
+  auto depleted = now_us();
   if (k.stops != 1 || k.used < k.grant || status(first).priority != 1)
     Bench::fail("inherited priority bypass");
+  if (k.used > Owner_limit) Bench::fail("lock owner CPU overrun", k.used);
   // The participant scheduler caps the requested priority at one. Even a
   // correctly encoded grant from this path must leave the balance intact.
-  auto p = l4_sched_param(65, 0xb7142580u);
-  p.affinity = l4_sched_cpu_set(1, 0, 1);
+  auto p = l4_sched_param(65, 0xb7140000u | Owner_grant);
+  p.affinity = l4_sched_cpu_set(0, 0, 1);
   auto thread = L4::Cap<L4::Thread>(self());
   check(l4_error(L4Re::Env::env()->scheduler()->run_thread(thread, p)), "scheduler ceiling");
   if (!k.capture(self()) || k.grants != 1 || k.used < k.grant || k.priority != 1)
     Bench::fail("unauthorized grant");
+  unsigned used = k.used;
+  check(first.migrate(1, m.deadline), "migrate depleted owner");
+  if (!k.capture(self()) || k.priority != 1 || k.grants != 1 || k.used != used)
+    Bench::fail("depleted migration");
+  // The owner deliberately waits for replenishment before releasing.
+  do {
+    if (now_us() > start + 400000) Bench::fail("missing kernel refill");
+    Bench::sleep_until_us(now_us() + 1000);
+    if (!k.capture(self())) Bench::fail("refill counter");
+  } while (k.priority == 1);
+  auto restored = now_us();
+  if (k.priority != 65 || k.grants != 2) Bench::fail("refill donation");
+  Trace finish{};
+  check_resume(finish, 1);
+  check(first.unlock(3, m.deadline), "release budget owner");
+  chain = {m.request, m.queued_us, acquired - start, depleted - acquired,
+           restored - depleted, now_us() - acquired, trace_read_ns, used,
+           finish.overwritten_since(begin.sequence)};
+  recorded = true;
+  check(first.reply(41, m.deadline), "budget reply");
+  receive_at_65(first, 41);
+  check(first.lock(3, end()), "lost owner");
   // No reply, retire, TLS destructor or other signal to rtmgr. Joining
   // this pthread destroys the L4 thread and revokes the manager's mapping.
   return nullptr;
@@ -338,8 +483,21 @@ void *caller(void *)
 {
   Client c(gate("caller"));
   check(c.join(self(), end()), "caller admission");
+  if (c.migrate(1, end()) != EPERM) Bench::fail("unauthorized migration");
   unsigned answer = 0;
   auto start = now_us();
+  check(c.send(40, answer, end()), "budget call");
+  auto total = now_us() - start;
+  if (answer != 41 || !recorded || !chain.id || !chain.refill ||
+      total < chain.queued + chain.lock + chain.held) Bench::fail("chain timing");
+  printf("RT_CHAIN PASS id=%llu cpus=1-0-1 queue_us=%llu lock_us=%llu to_low_us=%llu "
+         "refill_us=%llu held_us=%llu total_us=%llu charged_us=%u overwritten=%u trace_read_ns=%llu\n",
+         (unsigned long long)chain.id, (unsigned long long)chain.queued,
+         (unsigned long long)chain.lock, (unsigned long long)chain.depleted,
+         (unsigned long long)chain.refill, (unsigned long long)chain.held,
+         (unsigned long long)total, chain.used, chain.overwritten,
+         (unsigned long long)chain.trace_read_ns);
+  start = now_us();
   int rc = c.send(41, answer, end());
   if (rc != ECONNRESET) Bench::fail("lost request", rc);
   auto delay = now_us() - start;
@@ -412,7 +570,8 @@ int main(int argc, char **argv)
 {
   if (argc != 2) Bench::fail("role");
   auto role = argv[1];
-  if (!strcmp(role, "sched")) { test_scheduling(); return 0; }
+  if (!strcmp(role, "handoff")) { test_handoff(); return 0; }
+  if (!strcmp(role, "sched")) { test_scheduling(); test_stalled_manager(); return 0; }
   Client c(gate("policy"));
   if (!strcmp(role, "device")) device(c);
   else if (!strcmp(role, "pool")) pool(c);

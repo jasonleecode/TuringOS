@@ -51,19 +51,20 @@ ENTRY=native-shell ./build.sh --board virt all
 | 想做什么 | virt 入口 | 启动后看什么 |
 |---|---|---|
 | 使用 Shell、桌面、网络和 ext4 | [`native-shell`](conf/profiles/dev/native-shell.cfg) | 登录后执行 `help`、`ifconfig` 或 `run lvgl-desktop &` |
-| 让控制任务与开发系统同时运行 | [`control-demo`](docs/architecture/architecture.md) | 登录后执行 `run rtstat`，查看周期数和响应时间 |
+| 对照控制线程分核与同核运行 | [`control-demo` 与 `control-shared`](docs/architecture/architecture.md) | 登录后执行 `run rtstat`，查看响应时间、传感器状态和输出 |
 | 验证锁、周期唤醒和控制 IPC | [`rt-check`、`rt-loop`](docs/architecture/rt-validation.md) | 自动输出测试结果 |
 | 复现同核优先级反转 | [`rt-policy`](docs/architecture/rt-policy.md) | 检查继承、协作预算和中断路由 |
-| 验证内核预算、跨核继承和线程故障恢复 | [`rt-service`](docs/architecture/rt-service.md) | 检查 `RT_KERNEL_BUDGET`、`RT_POOL` 和 `RT_DEVICE` |
+| 验证内核预算、跨核继承和线程故障恢复 | [`rt-service`](docs/architecture/rt-service.md) | 检查 `RT_STALL`、`RT_CHAIN`、`RT_KERNEL_BUDGET` 和 `RT_POOL` |
+| 测试客户端失联和温度驱动进程重启 | [`control-recovery`](docs/architecture/rt-validation.md#整机故障注入) | 仅用于实验。自动终止测试客户端和两代驱动，检查采样恢复与稳态开销 |
 
-`control-demo` 将模拟控制链放在 CPU 1，普通服务和应用放在 CPU 0。这是该入口的部署选择。独立实时实验镜像启动后自动执行测试，没有交互式 Shell 或桌面。
+`control-demo` 在 CPU 1 运行输入与控制线程，`control-shared` 让两者与普通应用共享 CPU 0。两个入口使用同一个开发内核和 CPU 0 上的 `temp0` 驱动。QEMU 中的温度值和控制输出均为模拟数据。可执行 `svc restart temp0`，再用 `run rtstat` 查看新实例和旧句柄拒绝次数。独立实时实验镜像自动执行测试，没有交互式 Shell 或桌面。
 
 ```sh
 ENTRY=control-demo ./build.sh --board virt all
 ./run_qemu_virt.sh --cfg control-demo --smp 2 --headless
 ```
 
-**实时能力边界**　内核强制限制前台执行时间的机制目前仅在 `virt/rt-service` 启用。额度耗尽后线程降至后台，仍可使用空闲 CPU。QEMU 回归验证了功能，实体板上的最坏响应时间和可承受的干扰范围仍待测量。
+**实时能力边界**　`rt-service` 与 `control-recovery` 使用实验内核。前者验证前台 CPU 预算，额度耗尽后线程降至后台，仍可使用空闲 CPU。后者用内核计数器检查故障恢复。QEMU 回归验证了功能，实体板上的最坏响应时间和可承受的干扰范围仍待测量。
 
 ## 目标板和工具链
 
@@ -108,6 +109,10 @@ for entry in rt-check rt-loop rt-policy rt-service; do
     ENTRY="$entry" ./build.sh --board virt all || exit 1
 done
 python3 tests/qemu/ci_realtime.py
+
+# 在完整服务镜像中注入故障，使用模拟温度设备
+ENTRY=control-recovery ./build.sh --board virt all
+python3 tests/qemu/ci_recovery.py
 ```
 
 完整开发系统的回归需要先构建 `native-shell`，并安装 Python 的 `pexpect`。执行 `python3 tests/qemu/ci_system_services.py` 会在临时磁盘上启动两次。更多测试和实体板采集步骤见[验证指南](docs/architecture/rt-validation.md)。

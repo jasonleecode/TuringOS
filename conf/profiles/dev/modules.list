@@ -34,7 +34,6 @@ module authd
 module syslogd
 module spawnd
 module devmgr
-module ds18b20-server
 module tef6686hn-server
 module fb-drv
 module lvgl-demo
@@ -58,12 +57,34 @@ module exectest
 entry native-shell
 roottask moe rom/native-shell.cfg
 module-group virt-services
+module ds18b20-server
 
 entry control-demo
 moe control-demo.cfg
 module-group virt-services
+module ds18b20-server
+module rtmgr
 module rt-loop
 module rtstat
+
+entry control-shared
+moe control-shared.cfg
+module-group virt-services
+module ds18b20-server
+module control-demo.cfg
+module rtmgr
+module rt-loop
+module rtstat
+
+entry control-recovery
+moe control-recovery.cfg
+module-group virt-services
+module control-demo.cfg
+module rtstat
+module rt-probe
+module[fname=ds18b20-server] ds18b20-fault
+module[fname=rtmgr] rtmgr-check
+module[fname=rt-loop] rt-loop-check
 
 entry bbb-native-shell
 moe bbb-native-shell.cfg

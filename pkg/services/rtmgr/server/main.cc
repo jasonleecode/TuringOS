@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
+#ifdef TURINGOS_TEST_RECOVERY
+#include "observe.h"
+#endif
 
 namespace {
 using namespace Rt;
@@ -156,12 +159,32 @@ bool respond(unsigned id, int rc, bool deferred, unsigned data, unsigned sender,
   mr[11] = uint32_t(b.peak_foreground >> 32);
   mr[12] = uint32_t(b.background);
   mr[13] = uint32_t(b.background >> 32);
-  auto tag = l4_msgtag(Protocol, 14, 0, 0);
+  if (sender != None) {
+    auto const &a = policy.actor[sender];
+    Time queued = now_us() - a.submitted;
+    mr[14] = uint32_t(a.order);
+    mr[15] = uint32_t(a.order >> 32);
+    mr[16] = uint32_t(queued);
+    mr[17] = uint32_t(queued >> 32);
+  }
+  auto tag = l4_msgtag(Protocol, sender == None ? 14 : 18, 0, 0);
   return (deferred ? pending[id] : current).reply(tag, u) == 0;
 }
 
 bool deliver(unsigned id, Time deadline)
 {
+#ifdef TURINGOS_TEST_HANDOFF
+  // Only the benchmark's separate rtmgr-stall binary contains this code.
+  // The high waiter has been selected, but no reply has been committed.
+  if (id == 1 && deadline != UINT64_MAX) {
+    auto u = l4_utcb();
+    auto t = l4_timeout_abs_u(deadline + 40000, 0, u);
+    auto tag = l4_ipc_receive(L4_INVALID_CAP, u, l4_timeout(L4_IPC_TIMEOUT_NEVER, t));
+    if (l4_ipc_error(tag, u) != L4_IPC_RETIMEOUT || now_us() < deadline)
+      fail("handoff timer");
+    puts("RT_INJECT handoff");
+  }
+#endif
   return now_us() < deadline && respond(id, 0, true);
 }
 
@@ -183,10 +206,41 @@ void account(unsigned id, Time now)
     fail("CPU clock regressed");
 }
 
+// Only devmgr owns this gate. It waits for drvd to reap the old process
+// before revoking the slot, and requires an acknowledgement before spawn.
+void revoke(unsigned id, l4_msgtag_t tag)
+{
+  auto mr = l4_utcb_mr_u(l4_utcb())->mr;
+  auto &a = policy.actor[id];
+  if (!a.supervised || tag.label() != Protocol || tag.words() != 4 || tag.items()
+      || mr[0] != Revoke) { respond(id, EPERM); return; }
+  Time now = now_us();
+  if (now >= (uint32_t(mr[2]) | (Time(mr[3]) << 32))) {
+    respond(id, ETIMEDOUT);
+    return;
+  }
+  pending[id].reset();
+  if (a.active) policy.abandon(id, now, deliver, reject, true);
+  if (threads[id].is_valid()) {
+    L4Re::Util::cap_alloc.free(threads[id], L4Re::This_task);
+#ifdef TURINGOS_TEST_RECOVERY
+    auto test = L4Re::Env::env()->task()->cap_valid(threads[id]);
+    if (l4_error(test) || test.label() || pending[id] || policy.busy(id))
+      fail("stale supervised slot");
+    printf("RT_REVOKE PASS instance=%u cap=0 pending=0 at_us=%llu\n",
+           a.generation, (unsigned long long)now_us());
+#endif
+    threads[id] = L4::Cap<L4::Thread>();
+  }
+  applied[id] = 0;
+  update(now_us());
+  respond(id, 0);
+}
+
 void dispatch(unsigned id, l4_msgtag_t tag, L4::Cap<L4::Thread> &incoming)
 {
   auto mr = l4_utcb_mr_u(l4_utcb())->mr;
-  unsigned op = mr[0], arg = mr[1];
+  unsigned op = mr[0] & 255, generation = mr[0] >> 8, arg = mr[1];
   Time until = uint32_t(mr[2]) | (Time(mr[3]) << 32);
   bool mapped = tag.items() == 1 && tag.words() == 4
                 && L4::Ipc::Snd_fpage(mr[4], mr[5]).cap_received();
@@ -194,27 +248,44 @@ void dispatch(unsigned id, l4_msgtag_t tag, L4::Cap<L4::Thread> &incoming)
   Time now = now_us();
   if (a.active && a.budget.limit && (a.budget.kernel() || op == Checkpoint || op == Status))
     account(id, now);
+  if (op == Submit && a.active && generation == a.generation && now < until
+      && tag.label() == Protocol && tag.words() == 4 && !tag.items()) {
+    unsigned mask = policy.admission_budgets(id, until);
+    for (unsigned i = 0; i < count; ++i)
+      if (i != id && (mask & (1u << i)) && policy.actor[i].active)
+        account(i, now_us());
+    now = now_us();
+  }
   update(now);
+  now = now_us();
   int rc = 0;
   if (tag.label() != Protocol || tag.words() != 4
       || (op == Register ? !mapped : tag.items() != 0)) rc = EPROTO;
   else if (now >= until) rc = ETIMEDOUT;
   else if (op == Register) {
     if (threads[id].is_valid()) rc = EALREADY;
-    else {
+    else if (!(rc = a.activate(generation))) {
       threads[id] = incoming;
       incoming = L4Re::Util::cap_alloc.alloc<L4::Thread>();
       if (!incoming.is_valid()) fail("cap slots");
-      a.active = true;
       Time initial;
       if (a.budget.limit) {
         if (consumed(id, initial)) a.budget.start(now, initial);
         else rc = ECONNRESET;
       }
     }
-  } else if (!a.active) rc = EPERM;
+  } else if (generation != a.generation) rc = ESTALE;
+  else if (!a.active) rc = EPERM;
   else switch (op) {
     case Status: break;
+    case Migrate:
+      if (!a.may_migrate(arg)) rc = EPERM;
+      else if (a.cpu != arg) {
+        a.cpu = arg;
+        // Use the normal priority update, with zero fresh execution credit.
+        applied[id] = 0;
+      }
+      break;
     case Checkpoint: rc = policy.checkpoint(id, now, until); break;
     case Begin: rc = policy.begin(id, now, until); break;
     case Finish: rc = policy.finish(id); break;
@@ -228,7 +299,10 @@ void dispatch(unsigned id, l4_msgtag_t tag, L4::Cap<L4::Thread> &incoming)
     }
     case Try_lock: rc = policy.lock(id, arg, now, until, true); break;
     case Lock: rc = policy.lock(id, arg, now, until); break;
-    case Unlock: rc = policy.unlock(id, arg, now, deliver); break;
+    case Unlock:
+      policy.release(id, arg, now, [id](int error) { return respond(id, error); }, deliver);
+      update(now_us());
+      return;
     case Abandon:
       policy.abandon(id, now, deliver, reject);
       reschedule(id, 1);
@@ -246,7 +320,9 @@ void dispatch(unsigned id, l4_msgtag_t tag, L4::Cap<L4::Thread> &incoming)
   if (rc == EINPROGRESS) pending[id] = std::move(current);
   update(now_us());
   if (rc == EINPROGRESS) return;
-  if (!respond(id, rc) && !rc) {
+  bool expired = !rc && (op == Lock || op == Try_lock || op == Begin) && now_us() >= until;
+  if ((!respond(id, expired ? ETIMEDOUT : rc, false, op == Register ? a.generation : 0)
+       || expired) && !rc) {
     // Registration is one-shot. Never leave a new lock or donation behind
     // when the caller timed out before the acknowledgement.
     if (op == Lock || op == Try_lock) policy.unlock(id, arg, now_us(), deliver);
@@ -262,6 +338,9 @@ void dispatch(unsigned id, l4_msgtag_t tag, L4::Cap<L4::Thread> &incoming)
 
 int main(int argc, char **argv)
 {
+#ifdef TURINGOS_TEST_RECOVERY
+  Recovery::origin(__builtin_frame_address(0));
+#endif
   auto env = L4Re::Env::env();
   auto mask = l4_sched_cpu_set(0, 0, ~0UL);
   if (l4_error(env->scheduler()->info(nullptr, &mask)) || !mask.map) fail("CPU set");
@@ -276,7 +355,8 @@ int main(int argc, char **argv)
     auto &b = a.budget;
     a.cpu = cpu;
     if (!a.configure(argv[i+1], gate, count) || a.cpu >= sizeof(mask.map)*8
-        || !(mask.map & (1UL << a.cpu))
+        || !(mask.map & (1UL << a.cpu)) || (a.migration_mask & ~mask.map)
+        || (a.migration_mask && !a.may_migrate(a.cpu))
         || a.base < 2 || a.base >= Manager_prio || a.server == i
         || a.locks >= (1u << Locks)
         || (b.limit && (b.limit < Tick_us || b.period < 2 * Tick_us))) fail("policy");
@@ -286,6 +366,17 @@ int main(int argc, char **argv)
     auto ep = env->get_cap<void>(gate);
     if (!ep.is_valid() || l4_error(l4_rcv_ep_bind_thread(ep.cap(), env->main_thread().cap(),
                                                         (i+1) << 2))) fail("gate");
+    char name[24];
+    snprintf(name, sizeof(name), "reset_%s", gate);
+    auto reset = env->get_cap<void>(name);
+    if (reset.is_valid()) {
+      // A restarting worker cannot carry private pthread state, a budget,
+      // or outstanding outgoing calls across process instances.
+      if (a.locks || b.limit || a.server != None || a.pool ||
+          l4_error(l4_rcv_ep_bind_thread(reset.cap(), env->main_thread().cap(),
+                                        (Clients+i+1) << 2))) fail("supervisor gate");
+      a.supervised = true;
+    }
   }
   auto incoming = L4Re::Util::cap_alloc.alloc<L4::Thread>();
   if (!incoming.is_valid()) fail("receive slot");
@@ -317,6 +408,7 @@ int main(int argc, char **argv)
       unsigned port = label >> 2;
       auto old_slot = incoming.cap();
       if (port && port <= count) dispatch(port-1, tag, incoming);
+      else if (port > Clients && port <= Clients + count) revoke(port-Clients-1, tag);
       else current.reset();
       if (tag.items() && incoming.cap() == old_slot)
         env->task()->release_cap(incoming);
@@ -338,5 +430,8 @@ int main(int argc, char **argv)
     }
     if (now >= tick) tick += ((now - tick) / Tick_us + 1) * Tick_us;
     if (changed) update(now);
+#ifdef TURINGOS_TEST_RECOVERY
+    if (policy.actor[0].generation == 3) Recovery::observe("rtmgr", 60, 150);
+#endif
   }
 }

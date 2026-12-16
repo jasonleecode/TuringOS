@@ -24,6 +24,8 @@
 | virt 实时镜像后台负载 | 0 | 1 | 2 MiB | 128 KiB |
 | control-demo 控制进程 | 1 | 81 | 2 MiB | 128 KiB |
 | control-demo 定时输入进程 | 1 | 80 | 2 MiB | 128 KiB |
+| control-shared 控制、定时输入两个进程 | 0 | 分别为 81、80 | 各 2 MiB | 各 128 KiB |
+| 两种控制部署的 rtmgr | 0、1 | 100 | 2 MiB | 192 KiB |
 
 内核、sigma0、Moe、Ned 和硬件镜像的 io 服务属于受信任的基础设施。BBB 的 io 独占 GPIO1 总线，输入输出进程只拿专用 vbus，控制进程没有 vbus。通用 BBB shell 不再接收 sigma0 或复合设备总线。
 
@@ -32,13 +34,15 @@
 ```sh
 export JOBS=12 BUILD_OUT="$(mktemp -d)"
 tests/host/ci_rt_host.sh
-for entry in rt-check rt-loop rt-policy rt-service smp-spawn-bench-ci native-shell control-demo; do
+for entry in rt-check rt-loop rt-policy rt-service smp-spawn-bench-ci native-shell control-demo control-shared control-recovery; do
     ENTRY=$entry ./build.sh --board virt all || exit 1
 done
 python3 tests/qemu/ci_realtime.py
+python3 tests/qemu/ci_recovery.py
 tests/qemu/ci_smp_smoke.sh --image "$BUILD_OUT/artifacts/virt/smp-spawn-bench-ci/bootstrap.elf" -n 3
 python3 tests/qemu/ci_system_services.py
 python3 tests/qemu/ci_system_services.py --entry control-demo
+python3 tests/qemu/ci_system_services.py --entry control-shared
 tests/host/ci_build_smoke.sh
 ```
 
@@ -52,6 +56,100 @@ tests/host/ci_build_smoke.sh
 - `ci_build_smoke.sh` 自建临时树，覆盖独立 procfs 和 cyclictest、冷构建、重复构建、删除产物、触碰静态库、板间隔离及 minimal。两个输出目录的一致性也可分别执行 `BUILD_OUT=... ./build.sh --board virt all` 后用 `cmp` 检查两个 `artifacts/virt/native-shell/bootstrap.elf`。
 
 ### 本轮回归记录
+
+2026-12-16，第二轮 P0 修复。主机测试、ASan 和 UBSan 均通过。双核 QEMU 的四个实时镜像通过 `ci_realtime.py`。`native-shell`、`control-demo` 和 `control-shared` 各通过两次带盘启动。两个控制入口首次启动的快照最大响应分别为 11.831 ms 和 19.365 ms，包含桌面、网络、管道、文件操作和驱动重启。
+
+| 镜像 | 引导 ELF 的 SHA-256 |
+|---|---|
+| `rt-service` | `2ea6bfb7fe5e8dd349717bb61c6f2419e54252ac4c8ad4a2d45b5bd595f4ef3e` |
+| `control-recovery` | `b29f55311723e845854ad239a5bda936c16f9cbe0a290df4b91346972848b2d7` |
+| `control-demo` | `40a399999b9a7980a9a5d565377eae4dea1c5f1d413edf23b659b0f78b5c129b` |
+| `control-shared` | `718b35a568560af4578366f815bc1060c682766faeb6caf20d60ce639f862664` |
+
+#### 管理器与内核预算
+
+单独连续启动 `rt-service` 五轮。每轮在真实调度器和管理器上注入六次锁交接停顿。IRQ、嵌套超时、请求准入和预算迁移分别在同一镜像内的独立场景测量，不能把这些时间相加作为一条请求的响应上界。
+
+| 观测项 | 五轮结果 |
+|---|---:|
+| 各轮 50 ms 限时锁等待的最大耗时 | 50.252–50.443 ms |
+| 已耗尽服务拒绝 25 ms 请求的耗时 | 2.121–3.271 ms |
+| 持锁迁移线程降级时累计前台用量 | 9.025–9.123 ms |
+| 观测到降级至重新提权 | 126.814–178.955 ms |
+| 独立连续负载的前台峰值 | 4.676–4.861 ms |
+| 虚拟 PL031 中断确认 | 每轮 3 次，均在 CPU 1，首次样本与读取请求编号相同 |
+
+调试时复现两处错误。外层调用超时后，下游保留过期的优先级。没有主动报告耗尽的服务也会让本应提前拒绝的短请求一直等到超时。修复后，[嵌套和准入测试](../../pkg/benchmark/rt-service/src/handoff.cc)要求内核中下游优先级回落到 10，短请求得到 `EAGAIN`，后续有效请求正常完成。
+
+另一次并行构建时，发放 9,600 µs 的持锁线程实际用量达到 10,391 µs，超过 10 ms 目标。持锁实验将预留从 400 µs 提高到 1,000 µs，发放额度降到 9,000 µs，回归同时检查实际用量不超过 10,000 µs。独立连续负载仍使用 400 µs 预留。增加预留会减少可用前台时间，仍需测量目标板中断延迟上界。
+
+#### 整机故障注入
+
+仅 [control-recovery](../../conf/profiles/dev/control-recovery.cfg) 打包[故障脚本](../../pkg/benchmark/rt-recovery/fault.h)和[内存观测程序](../../pkg/benchmark/rt-recovery/observe.cc)。[自动测试](../../tests/qemu/ci_recovery.py)在 64 MiB 双核 QEMU 中运行，不使用磁盘和网络。实验包含完整的开发服务配置、真实驱动进程和模拟温度读数。
+
+1. 测试客户端在同步读取中退出，没有关闭会话。接收线程在原请求截止前降回 25，迟到回复被拒绝。持续尝试打开设备的控制线程不会延长旧令牌的 500 ms 租期。
+2. 第一代和第二代驱动分别在第 14、20 次有效读取后、回复前退出。第二代还故意延迟一次回复，验证正常客户端超时后的提权撤销。监督进程回收两代旧进程，管理器检查线程能力和回复槽均已释放。
+3. 控制任务在每个无效周期验证零输出，拒绝旧令牌，从第三代恢复正常采样。连续三轮各完成 125 个周期，分别有 17、18、16 次无效读数，包含初始等待和故障期间。各轮观测最大响应为 15.517、17.765、15.264 ms。
+
+以驱动退出前打印的虚拟机时间戳为起点，六次故障中控制任务首次看到读取失败用时 7.235–7.912 ms，管理器完成撤销用时 84.722–295.110 ms，首次收到新实例有效读数用时 202.124–402.289 ms。前两者可以按不同顺序发生。此处起点与 `rtstat recovery_us` 的首次无效尝试不同。
+
+三轮中每代驱动第 10 次读取时驱动组的 `mem_used` 与 `quota_used` 均为 368,640 字节。下表只列预热后的观测窗口，管理器按分派循环计数，另外三条线程分别按控制周期和设备请求计数。
+
+| 线程 | 每轮窗口 | Pager 请求增量 | 已监测堆接口调用 | 观测栈深度 |
+|---|---:|---:|---:|---:|
+| 管理器 | 90 | 0 | 0 | 596 B |
+| 输入 | 30 | 0 | 0 | 724 B |
+| 控制 | 30 | 0 | 0 | 84 B |
+| 温度采样 | 30 | 0 | 0 | 404 B |
+
+测试构建在链接时拦截 `malloc`、`calloc`、`realloc`、`free`，在测量前验证拦截有效。栈深度从被测线程入口函数的帧地址量到插桩函数入口观测的最低栈指针。数据包含插桩开销，未覆盖库内部的全部栈帧、其他内存分配方式、启动和异常路径，不能据此确定最小安全栈容量。
+
+### 首轮 P0 回归记录
+
+2026-12-16，`fe56f16` 之后的 P0 修复。主机策略测试和 ASan、UBSan 检查通过，包括连续 64 轮交付前后交替失联。四个实时镜像通过 [ci_realtime.py](../../tests/qemu/ci_realtime.py)。`rt-check` 取得 100 个样本，零漏周期和超限，最大迟到 3.826 ms。`rt-loop` 完成 50 次请求，最大响应 0.872 ms。BBB 的 GPIO 镜像重新构建成功，未上板。
+
+| 镜像 | 引导 ELF 的 SHA-256 |
+|---|---|
+| `rt-service` | `9b6325fd8cd06f0aa162fc30360af89c6bd55fdf73e55e681fd3af62afc6ce87` |
+| `control-demo` | `63e54a063a48f4f3e524de6b0974a2d75d603d7b17038df0f673fe0c2855e05f` |
+| `control-shared` | `2752d54546e5203a051b14ad6475df86c0312a6f74cb3e6b4c2255003e58c23f` |
+
+另用双核 Cortex-A15、GICv2、48 MiB 连续启动 `rt-service` 五轮。每轮均通过[限时锁与预算测试](rt-service.md)。下表为这五次启动的观测范围。
+
+| 项目 | 最小值至最大值 |
+|---|---:|
+| 停顿 100 ms 时，两次 10 ms 限时加锁和一次 5 ms 探测的总耗时 | 25.926–26.093 ms |
+| 持锁迁移请求从发送至回复 | 159.743–191.010 ms |
+| 其中从观测到降级至恢复前台 | 143.551–175.278 ms |
+| 持锁线程首次耗尽时的前台累计用量 | 9,620–9,781 µs |
+| 请求区间内追踪环覆盖条数 | 398–468 条 |
+| 读取一次追踪快照 | 117,584–290,800 ns |
+| 另一次调用因服务线程消失收到重置 | 9.355–17.166 ms |
+| 独立连续负载每轮前台用量峰值，目标 5,000 µs | 4,650–4,817 µs |
+
+开发中曾在并行构建时观察到一次空闲锁探测返回 `ETIMEDOUT`。后续将已过期时限下的空闲锁测试放到确认解锁之后立即执行，保留 5 ms 探测时限。上述五轮以及与 `JOBS=12` 的 `native-shell` 增量构建重叠的另三轮均未复现。后三轮的三次锁调用合计耗时分别为 25.829、25.435、25.879 ms。仍需在持续高负载和真实管理器停顿时复测。远端锁空闲无法保证传输一定及时。
+
+持锁实验特意等到下一次补充才解锁。等待时间足以超出控制入口的 40 ms 截止期。两个完整控制入口的设备线程没有配置这项预算。排队、持锁和补充的时间段有包含关系，追踪环无法重建每次切换。
+
+### 完整系统中的控制链与驱动重启
+
+双核 QEMU virt，64 MiB，800×600 ramfb。两种部署均通过[两次带盘启动](../../tests/qemu/ci_system_services.py)。首次启动依次测空闲、CPU 0 上约 2 秒计算负载、启动 LVGL 桌面、两次终止并重启温度驱动、网络与文件服务。桌面启动后持续运行。普通 `native-shell` 保持 48 MiB，也通过两次带盘启动。
+
+| 首次启动的观测项 | `control-demo` 控制线程在 CPU 1 | `control-shared` 控制线程在 CPU 0 |
+|---|---:|---:|
+| 空闲区间平均响应 | 1.413 ms | 1.242 ms |
+| 计算负载区间平均响应 | 1.668 ms | 0.772 ms |
+| 桌面启动区间平均响应 | 1.758 ms | 1.454 ms |
+| 桌面、网络和文件服务区间平均响应 | 2.142 ms | 1.609 ms |
+| 截至最后快照的最大响应 | 19.997 ms | 14.922 ms |
+| 两次驱动重启的采样恢复耗时 | 102.061、101.669 ms | 151.654、100.332 ms |
+| 完成周期 / 有效读取 / 无效读数置零 | 249 / 228 / 21 | 259 / 239 / 20 |
+
+每次重启都拒绝一个旧句柄，实例号依次为 1、2、3。恢复耗时从连续无效样本的首次尝试算至新实例首次有效读取，跨越多个周期。无效读数包含启动期间驱动未就绪、请求超时和重启期间的缺失。设备时限为 8 ms，超时返回可能更晚，迟到样本会丢弃。两组数据各来自一次工作负载回放，不能据此断定某种部署更快。
+
+调试中，两种控制部署在 48 MiB 下同时运行桌面和三级管道时均出现内核页分配失败。调整为 64 MiB 后，Fiasco 的内核预留由 4 MiB 变为 6 MiB。应用组配额保持 12 MiB。测试会检查分配失败和管道启动失败日志。
+
+### 早期预算与线程恢复基线（7cc7a98）
 
 2026-12-16 在双核 QEMU ARM virt、Cortex-A15、48 MiB、GICv2 上连续启动 `rt-service` 五次。两处独立输出目录生成的引导 ELF 逐字节相同，SHA-256 为 `aa110f8ef25a3063ce0fc85ac1982fa3c7d920dbe590cbb49e308487e28a5800`。
 

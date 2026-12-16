@@ -9,7 +9,7 @@
 // Trusted static participants only. One private gate per registered thread.
 // The server takes priorities, call targets and lock permissions from Ned.
 namespace Rt {
-enum Op : unsigned { Register, Status, Begin, Finish, Lock, Unlock, Retire, Checkpoint, Submit, Listen, Reply, Try_lock, Abandon };
+enum Op : unsigned { Register, Status, Begin, Finish, Lock, Unlock, Retire, Checkpoint, Submit, Listen, Reply, Try_lock, Abandon, Migrate, Revoke };
 constexpr int Protocol = 0x514;
 using Time = uint64_t;
 inline Time now_us() { return l4_kip_clock_ns(l4re_kip()) / 1000; }
@@ -22,17 +22,20 @@ struct Status_info {
 struct Message {
   unsigned data, sender;
   Time deadline;
+  Time request, queued_us;
+  unsigned priority;
 };
 
 class Client {
   l4_cap_idx_t gate;
+  mutable unsigned generation = 0;
   int request(Op op, unsigned arg, Time until, Status_info *info = nullptr,
               l4_cap_idx_t thread = L4_INVALID_CAP, Message *msg = nullptr) const
   {
     if (until <= now_us()) return ETIMEDOUT;
     auto u = l4_utcb();
     auto mr = l4_utcb_mr_u(u)->mr;
-    mr[0] = op;
+    mr[0] = unsigned(op) | (generation << 8);
     mr[1] = arg;
     mr[2] = uint32_t(until);
     mr[3] = uint32_t(until >> 32);
@@ -46,20 +49,32 @@ class Client {
       auto e = l4_ipc_error(tag, u);
       return e == L4_IPC_SETIMEOUT || e == L4_IPC_RETIMEOUT ? ETIMEDOUT : EIO;
     }
-    if (tag.label() != Protocol || tag.words() != 14 || tag.items()) return EPROTO;
+    bool delivered = op == Listen && !mr[0];
+    if (tag.label() != Protocol || tag.words() != (delivered ? 18u : 14u) || tag.items()) return EPROTO;
+    if (op == Register && !mr[0]) generation = mr[6];
     if (info) *info = {unsigned(mr[1]), unsigned(mr[2]), unsigned(mr[3]),
                        mr[4] | (Time(mr[5]) << 32), mr[10] | (Time(mr[11]) << 32),
                        mr[12] | (Time(mr[13]) << 32)};
-    if (msg) *msg = {unsigned(mr[6]), unsigned(mr[7]), mr[8] | (Time(mr[9]) << 32)};
+    if (msg) {
+      *msg = {unsigned(mr[6]), unsigned(mr[7]), mr[8] | (Time(mr[9]) << 32), 0, 0, unsigned(mr[1])};
+      if (delivered) {
+        msg->request = mr[14] | (Time(mr[15]) << 32);
+        msg->queued_us = mr[16] | (Time(mr[17]) << 32);
+      }
+    }
     return int(mr[0]);
   }
 public:
   explicit Client(l4_cap_idx_t endpoint) : gate(endpoint) {}
+  unsigned instance() const { return generation; }
+  // Accepted only on the supervisor's separate gate after driver teardown.
+  int revoke(Time until) const { return request(Revoke, 0, until); }
   int join(l4_cap_idx_t thread, Time until) const
   { return request(Register, 0, until, nullptr, thread); }
   int status(Status_info &info, Time until) const
   { return request(Status, 0, until, &info); }
   int retire(Time until) const { return request(Retire, 0, until); }
+  int migrate(unsigned cpu, Time until) const { return request(Migrate, cpu, until); }
   int abandon(Time until) const { return request(Abandon, 0, until); }
   // Between work units, voluntarily block if the current budget is exhausted.
   // Never park a lock owner or a server with an outstanding dependency.
