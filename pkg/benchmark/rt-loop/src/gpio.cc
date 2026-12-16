@@ -54,7 +54,7 @@ void Gpio::open()
     Bench::fail("GPIO direct IRQ binding");
 
   regs = reinterpret_cast<volatile unsigned *>(addr);
-  if (read(Enable) || (read(Direction) & (input | output)) != (input | output)
+  if (read(Enable) || read(Enable + 4) || (read(Direction) & (input | output)) != (input | output)
       || ((read(Low) | read(High) | read(Falling) | read(Rising)) & input))
     Bench::fail("GPIO bank in use");
   set(false);
@@ -70,7 +70,9 @@ bool Gpio::receive(unsigned timeout_us)
   auto tag = l4_irq_receive(irq.cap(), l4_timeout(t, t));
   if (l4_msgtag_has_error(tag) || !(read(Status) & input)) return false;
   write(Status, input);
-  return true;
+  // Drain posted W1C before unmasking. A second edge this early violates
+  // the single-event contract. Do not silently merge it into this sample.
+  return !(read(Status) & input);
 }
 
 void Gpio::set(bool high)

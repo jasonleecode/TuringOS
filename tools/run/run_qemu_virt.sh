@@ -100,6 +100,7 @@ while [[ $# -gt 0 ]]; do
                           control-demo      控制线程绑 CPU 1，普通应用在 CPU 0 (至少 2 核)
                           control-shared    控制线程与普通应用共享 CPU 0 (至少 2 核)
                           control-recovery  故障注入实验，自动退出客户端和温度驱动 (至少 2 核)
+                          rt-affinity       CPU 0 中断与 CPU 1 压力隔离 (至少 2 核)
                           rt-policy         同核优先级继承、预算与外设 IRQ (至少 2 核)
                           rt-service        跨核设备服务、内核追踪和 pthread PI (至少 2 核)
                           lvgl-demo         图形演示
@@ -157,7 +158,7 @@ if [[ -z $CFG_NAME ]]; then
     CFG_NAME=native-shell
     if grep -qs '^# CONFIG_PKG_NATIVE_SHELL is not set$' "$out/l4re_virt/.kconfig"; then CFG_NAME=minimal; fi
 fi
-if [[ ( $CFG_NAME == control-* || $CFG_NAME == rt-policy || $CFG_NAME == rt-service ) && $SMP_CPUS -lt 2 ]]; then
+if [[ ( $CFG_NAME == control-* || $CFG_NAME == rt-affinity || $CFG_NAME == rt-policy || $CFG_NAME == rt-service ) && $SMP_CPUS -lt 2 ]]; then
     echo "$CFG_NAME requires CPU 0 and CPU 1. Use --smp 2 or more." >&2
     exit 2
 fi

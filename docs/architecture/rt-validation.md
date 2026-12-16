@@ -34,10 +34,11 @@
 ```sh
 export JOBS=12 BUILD_OUT="$(mktemp -d)"
 tests/host/ci_rt_host.sh
-for entry in rt-check rt-loop rt-policy rt-service smp-spawn-bench-ci native-shell control-demo control-shared control-recovery; do
+for entry in rt-check rt-loop rt-policy rt-affinity rt-service smp-spawn-bench-ci native-shell control-demo control-shared control-recovery; do
     ENTRY=$entry ./build.sh --board virt all || exit 1
 done
 python3 tests/qemu/ci_realtime.py
+python3 tests/qemu/ci_affinity.py
 python3 tests/qemu/ci_recovery.py
 tests/qemu/ci_smp_smoke.sh --image "$BUILD_OUT/artifacts/virt/smp-spawn-bench-ci/bootstrap.elf" -n 3
 python3 tests/qemu/ci_system_services.py
@@ -197,7 +198,9 @@ QEMU ARM virt，Cortex-A15，双核，48 MiB。完整系统两次启动通过。
 
 ## BBB 实验台的时间合同
 
-**只在已确认引脚用途的独立实验台使用** [bbb-rt-gpio](../../conf/profiles/rt/bbb-rt-gpio.cfg)。该镜像会配置 GPIO1 第 12 位为上升沿输入并驱动第 13 位输出。上电前由实验人员核实板卡版本、复用、电压、时钟和接线。固件需启用 GPIO1 时钟，完成引脚复用，两线初始为输入，保留此 bank 和 IRQ 96 给实验。程序不配置时钟或复用，遇到占用、映射或直接 IRQ 绑定失败时停止。
+[硬件实现与上板验收](../boards/bbb-rt.md)列出了 HW-01 至 HW-13 的实现、操作前提和待测项。2026-12-16，普通、GPIO 基线和压力镜像均通过交叉构建和产物隔离检查。主机设备模型通过 ASan、UBSan 和泄漏检查。双核 QEMU 的 rt-affinity 与 rt-policy 分别在 CPU 0 和 CPU 1 确认三次 IRQ 34，越界调度请求均被拒绝。QEMU 实时回归和故障恢复回归也已通过。
+
+**只在已确认引脚用途的独立实验台使用** [bbb-rt-gpio](../../conf/profiles/rt/bbb-rt-gpio.cfg)。该镜像会配置 GPIO1 第 12 位为上升沿输入并驱动第 13 位输出。上电前由实验人员核实板卡版本、复用、电压、时钟和接线。引导程序启用 GPIO1 时钟，固件需完成引脚复用，两线初始为输入，保留此 bank 和 IRQ 98 给实验。程序不配置时钟或复用，遇到占用、映射或直接 IRQ 绑定失败时停止。
 
 下列数值为本次选用的实验参数，未经产品需求确认。以外部输入的上升沿为起点，以输出翻转为终点。标称周期 10 ms，最小间隔 10 ms，最大突发 1 个，截止期 2 ms。输入共 1,000 次，输出从低开始，依次为高、低。首个输入等待约 10 s，后续等待约 100 ms。IRQ 到达后经一次有截止时间的 IPC 决策，校验通过才写输出。失败退出时请求拉低并将引脚恢复为输入。掉电、进程卡死等场景的输出状态需要另行验证。
 
@@ -206,13 +209,13 @@ ENTRY=bbb-rt-gpio ./build.sh --board bbb all
 image="$BUILD_OUT/artifacts/bbb/bbb-rt-gpio/bootstrap.elf"
 sha256sum "$image"
 # 上板后保留串口日志。看到 GPIO READY 后注入脉冲并采集。
-python3 tests/hardware/check_gpio.py edges.csv --serial serial.log --image "$image" \
+python3 tests/hardware/check_gpio.py edges.csv --serial serial.log --image "$image" --profile baseline \
     --board-id "$BOARD_ID" --uncertainty-ns "$INSTRUMENT_ERROR_NS"
 ```
 
 采集文件第一行是 `timestamp_ns,channel,level`，时间戳取同一外部时基。仅采集输入上升沿和所有输出边沿，依次为 `in,1` 和 `out,1` 或 `out,0`。检查器拒绝缺失、额外、错序和错误电平，输入间隔须在 10 至 20 ms 之间。每次延迟加仪器不确定度必须不大于 2 ms。报告记录板卡标识、镜像、串口日志及采集文件摘要。实验人员应核对所刷镜像与报告摘要一致。
 
-**尚无实体板实测。** 内部计时从 IRQ 交付后开始，不覆盖引脚到中断的时延。验收还需在指定频率、最大允许 IRQ 负载、缓存和总线干扰下，测定最长关中断区、调度阻塞、IPC 及输出写入开销，检查稳态缺页和栈高水位。只有这些上界与干扰假设支持截止期，并且同一镜像通过外部测量与故障测试，才能给出硬实时结论。
+**尚无实体板实测。** 分段跟踪从内核选择 IRQ 后开始，RT_LOOP 统计从用户态收到 IRQ 后开始，两者都不覆盖引脚到中断控制器的时延。验收还需在指定频率、最大允许 IRQ 负载、缓存和总线干扰下，测定最长关中断区、调度阻塞、IPC 及输出写入开销，检查稳态缺页和栈高水位。只有这些上界与干扰假设支持截止期，并且同一镜像通过外部测量与故障测试，才能给出硬实时结论。
 
 ### 在同一份采集上核对响应时间模型
 

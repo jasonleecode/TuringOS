@@ -124,7 +124,8 @@ def validate():
                             refs.update(re.findall(r"\brom/([\w.-]+)", line))
         if refs - modules:
             raise ValueError(f"{name} missing ROM modules {refs - modules}")
-        if product["profile"] == "rt" and (modules - {
+        extras = {"bbb-lab", "bbb-lab.io"} if name == "bbb-rt-stress" else set()
+        if product["profile"] == "rt" and (modules - extras - {
                 "l4re", "ned", "rt-loop", "domains.lua", f"{name}.cfg", "io", "bbb-rt-gpio.io"}):
             raise ValueError(f"{name} unexpected RT module")
     return products

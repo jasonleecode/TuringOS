@@ -26,8 +26,10 @@ TuringOS 使用 L4Re 的 `modules.list` 机制管理启动项。virt 的开发�
 | `rt-check` | virt 锁超时、池耗尽和周期唤醒检查 |
 | `rt-loop` | virt 控制进程、定时输入进程和后台负载 |
 | `rt-policy` | [同核优先级继承、采样预算与 IRQ 路由](rt-policy.md)，双核 virt |
+| `rt-affinity` | 双核 virt，PL031 中断固定到 CPU 0，负载固定到 CPU 1 |
 | `rt-service` | [实验内核预算、跨核服务、锁和故障恢复](rt-service.md)，双核 virt |
 | `bbb-rt-gpio` | [专用实验台的 IRQ 闭环](rt-validation.md)，会改变 GPIO1 引脚方向 |
+| `bbb-rt-stress` | [专用压力实验](../boards/bbb-rt.md)，独占 EDMA、PRU0、SRAM 页和 WDT1，可复位整板 |
 | `imx6ul-native-shell` | i.MX6UL 无盘开发系统 |
 | `rpi4-native-shell` | Raspberry Pi 4 串口系统 |
 | `minimal` | 关闭可选产品包后的最小 Ned 系统 |

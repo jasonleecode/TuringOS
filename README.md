@@ -53,6 +53,7 @@ ENTRY=native-shell ./build.sh --board virt all
 | 使用 Shell、桌面、网络和 ext4 | [`native-shell`](conf/profiles/dev/native-shell.cfg) | 登录后执行 `help`、`ifconfig` 或 `run lvgl-desktop &` |
 | 对照控制线程分核与同核运行 | [`control-demo` 与 `control-shared`](docs/architecture/architecture.md) | 登录后执行 `run rtstat`，查看响应时间、传感器状态和输出 |
 | 验证锁、周期唤醒和控制 IPC | [`rt-check`、`rt-loop`](docs/architecture/rt-validation.md) | 自动输出测试结果 |
+| 验证中断亲和性与负载隔离 | [`rt-affinity`](tests/qemu/ci_affinity.py) | 对照 `rt-policy` 检查两个 CPU 的 GIC 确认记录 |
 | 复现同核优先级反转 | [`rt-policy`](docs/architecture/rt-policy.md) | 检查继承、协作预算和中断路由 |
 | 验证内核预算、跨核继承和线程故障恢复 | [`rt-service`](docs/architecture/rt-service.md) | 检查 `RT_STALL`、`RT_CHAIN`、`RT_KERNEL_BUDGET` 和 `RT_POOL` |
 | 测试客户端失联和温度驱动进程重启 | [`control-recovery`](docs/architecture/rt-validation.md#整机故障注入) | 仅用于实验。自动终止测试客户端和两代驱动，检查采样恢复与稳态开销 |
@@ -72,7 +73,7 @@ ENTRY=control-demo ./build.sh --board virt all
 |---|---|---|---|
 | QEMU ARM virt，Cortex-A15 | `virt` | `native-shell` | [GTK、VNC 或串口](docs/boards/qemu_setup.md) |
 | Raspberry Pi 4B，AArch64 | `rpi4` | `rpi4-native-shell` | `./run_qemu.sh --board rpi4 --check` 检查 ELF，模拟器需要 `raspi4b` 机型 |
-| BeagleBone Black，AM335x | `bbb` | `bbb-native-shell` | [构建与上板前检查](docs/boards/beaglebone_black.md)，仅真机运行 |
+| BeagleBone Black，AM335x | `bbb` | `bbb-native-shell` | [构建](docs/boards/beaglebone_black.md) · [实时内核与硬件验收](docs/boards/bbb-rt.md)，仅真机运行 |
 | i.MX6UL，Cortex-A7 | `imx6ul` | `imx6ul-native-shell` | `./run_qemu_imx6ul.sh`，QEMU 机型为 `mcimx6ul-evk` |
 
 `./build.sh` 省略板型时默认选择 `rpi4`。ARMv7 使用 `arm-linux-gnueabihf-` 或脚本检测到的 Arm GNU 12.3 工具链。AArch64 优先使用 `aarch64-elf-`，也支持 `aarch64-linux-gnu-`。可用 `CROSS_COMPILE` 指定其他工具链前缀。BBB 和 RPi4 需要在打包前准备[串口登录凭据](docs/architecture/boot-entry-config.md)。这三种实体板的默认入口均未接入物理 HDMI 显示。
@@ -104,11 +105,12 @@ JOBS=12 ./build.sh --board virt all
 # 主机策略、产品清单、源码布局和采集工具
 tests/host/ci_rt_host.sh
 
-# 构建四个独立实验镜像并运行双核 QEMU 回归
-for entry in rt-check rt-loop rt-policy rt-service; do
+# 构建五个独立实验镜像并运行双核 QEMU 回归
+for entry in rt-check rt-loop rt-policy rt-affinity rt-service; do
     ENTRY="$entry" ./build.sh --board virt all || exit 1
 done
 python3 tests/qemu/ci_realtime.py
+python3 tests/qemu/ci_affinity.py
 
 # 在完整服务镜像中注入故障，使用模拟温度设备
 ENTRY=control-recovery ./build.sh --board virt all

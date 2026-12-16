@@ -1,6 +1,7 @@
 // One outstanding request, no queue, retry or allocation in the measured loop.
 #include "../../bench_runtime.h"
 #include "gpio.h"
+#include "board.h"
 #include <l4/re/mem_alloc>
 #include <l4/re/rm>
 #include <l4/sys/rcv_endpoint.h>
@@ -120,6 +121,9 @@ int controller(l4_cap_idx_t gate, unsigned count)
   auto u = l4_utcb();
   if (l4_error(l4_rcv_ep_bind_thread(gate, pthread_l4_cap(pthread_self()), 4)))
     Bench::fail("controller gate");
+#ifdef TURINGOS_BBB
+  unsigned initial = 0;
+#endif
   for (unsigned seq = 0; ; ++seq) {
     l4_umword_t label;
     auto t = l4_timeout_from_us(seq <= 1 ? 15000000 : 2000000);
@@ -140,8 +144,17 @@ int controller(l4_cap_idx_t gate, unsigned count)
 #ifdef TURINGOS_TEST_RECOVERY
     if (!count) Recovery::observe("control", 85, 115);
 #endif
+#ifdef TURINGOS_BBB
+    if (count == Gpio_samples && !seq) initial = Board::faults();
+#endif
     if (count && seq == count) break;
   }
+#ifdef TURINGOS_BBB
+  if (count == Gpio_samples) {
+    if (Board::faults() != initial) Bench::fail("controller pager");
+    puts("BBB_CONTROLLER faults=0");
+  }
+#endif
   return 0;
 }
 
@@ -178,8 +191,12 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
 #ifdef TURINGOS_TEST_RECOVERY
   Recovery::origin(__builtin_frame_address(0));
 #endif
+#ifndef TURINGOS_BBB
+  if (hardware) Bench::fail("BBB GPIO requires the AM335x image");
+#endif
   unsigned const cpu = prepare(80, page != nullptr);
   Gpio gpio;
+  Board::Run board;
   Sensor sensor;
   if (page) sensor.join();
   if (!call(gate, 0, Bench::now_ns() / 1000 + 2000000, page ? 0u : ~0u))
@@ -188,6 +205,12 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
   unsigned const budget = hardware ? 2000 : Rt_status::Deadline_us;
   unsigned const count = hardware ? Gpio_samples : Timer_samples;
   if (hardware) {
+    // Touch each sample page before the steady-state fault baseline.
+    for (auto &sample : Board::samples)
+      *static_cast<volatile unsigned *>(&sample.delivery) = 0;
+    board.health = L4Re::Env::env()->get_cap<void>("health");
+    Board::budget_probe(cpu);
+    if (!board.report(0)) Bench::fail("BBB lab startup");
     gpio.open();
     puts("GPIO READY input=12 output=13");
     fflush(stdout);
@@ -200,22 +223,25 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
   bool stats = !l4_error(l4_thread_stats_time(thread, &before));
   Rt_status::Sample status{};
   status.cpu = cpu;
+  if (hardware) board.initial = Board::faults();
   Clock release = Bench::now_ns() / 1000;
   for (unsigned seq = 1; page || seq <= count; ++seq) {
     release += period;
     if (hardware) {
       if (!gpio.receive(seq == 1 ? 10000000 : 100000)) break;
-      release = Bench::now_ns() / 1000; // IRQ delivery, not the external edge
+      // Time at user delivery excludes the external edge to kernel IRQ.
     } else Bench::sleep_until_us(release);
     Clock send = Bench::now_ns();
+    if (hardware) release = send / 1000;
     unsigned sample = page ? sensor.sample(release, status) : ~0u;
     if (!call(gate, seq, release + budget, sample)) break;
+    Clock reply = hardware ? Bench::now_ns() : 0;
     if (hardware) gpio.set(seq & 1);
     Clock finish = Bench::now_ns();
     total_rpc += finish - send;
     Clock elapsed = finish - release * 1000;
     if (elapsed > worst) { worst = elapsed; worst_seq = seq; }
-    if (elapsed > budget * 1000ULL) break;
+    if (elapsed > budget * 1000ULL || (hardware && !board.record(seq, send, reply, finish))) break;
     ++completed;
     if (page) {
       status.completed = completed;
@@ -243,7 +269,10 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
     page->publish(status);
     Bench::fail("control deadline or RPC");
   }
-  if (hardware) gpio.close(); // force low and release on any failure
+  if (hardware) {
+    gpio.close();
+    board.finish(completed);
+  }
   stats = stats && !l4_error(l4_thread_stats_time(thread, &after));
   printf("RT_LOOP %s source=%s samples=%u max_ns=%llu worst=%u rpc_ns=%llu cpu_us=%lld\n",
          completed == count ? "PASS" : "FAIL", hardware ? "irq" : "timer",

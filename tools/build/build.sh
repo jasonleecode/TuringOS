@@ -49,7 +49,8 @@ BUILD_OUT=$(cd "$BUILD_OUT" && pwd -P)
 KERNEL_BUILD="$BUILD_OUT/kernel_$BUILD_KEY"
 # Keep the experimental scheduler configuration out of the standard kernel.
 experimental_kernel=0
-if [[ $BOARD == virt && ( $requested_entry == rt-service || $requested_entry == control-recovery ) ]]; then
+if [[ $BOARD == virt && ( $requested_entry == rt-service || $requested_entry == control-recovery ) ]] ||
+   [[ $BOARD == bbb && ( $requested_entry == bbb-rt-gpio || $requested_entry == bbb-rt-stress ) ]]; then
     experimental_kernel=1
     KERNEL_BUILD="${KERNEL_BUILD}_service"
 fi
@@ -145,10 +146,20 @@ build_kernel() (
 
     if (( experimental_kernel )); then
         local config="$KERNEL_BUILD/globalconfig.out"
+        if [[ $BOARD == bbb ]] && ! grep -qx CONFIG_AM33XX_RT=y "$config"; then
+            sed -i '/CONFIG_AM33XX_RT/d' "$config"
+            echo CONFIG_AM33XX_RT=y >>"$config"
+            $MAKE -C "$KERNEL_BUILD" olddefconfig CROSS_COMPILE="$CROSS_COMPILE"
+        fi
         if ! grep -qx CONFIG_TURINGOS_RT=y "$config" || ! grep -qx CONFIG_ONE_SHOT=y "$config"; then
             sed -i '/CONFIG_TURINGOS_RT\|CONFIG_ONE_SHOT/d' "$config"
             printf '%s\n' CONFIG_TURINGOS_RT=y CONFIG_ONE_SHOT=y >>"$config"
             $MAKE -C "$KERNEL_BUILD" olddefconfig CROSS_COMPILE="$CROSS_COMPILE"
+        fi
+        if [[ $BOARD == bbb ]]; then
+            for option in AM33XX_RT SYNC_CLOCK; do
+                grep -qx "CONFIG_$option=y" "$config" || error "Required BBB option $option unavailable"
+            done
         fi
         for option in TURINGOS_RT ONE_SHOT FINE_GRAINED_CPUTIME; do
             grep -qx "CONFIG_$option=y" "$config" || error "Required experiment option $option unavailable"
@@ -349,7 +360,7 @@ collect() {
 case "$target" in
     cleanall)
         rm -rf "$L4RE_BUILD" "$BUILD_OUT/kernel_$BUILD_KEY" "$ARTIFACTS" "$BUILD_OUT/.last-build-$BOARD.json"
-        if [[ $BOARD == virt ]]; then rm -rf "$BUILD_OUT/kernel_virt_service"; fi ;;
+        if [[ $BOARD == virt || $BOARD == bbb ]]; then rm -rf "$BUILD_OUT/kernel_${BUILD_KEY}_service"; fi ;;
     clean)
         if [[ -d $KERNEL_BUILD ]]; then "$MAKE" -C "$KERNEL_BUILD" clean; fi
         if [[ -d $L4RE_BUILD ]]; then board_make clean; rm -rf "$L4RE_BUILD/images"; fi

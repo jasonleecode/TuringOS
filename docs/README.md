@@ -13,7 +13,7 @@
 | 理解实时任务与桌面如何共存 | [系统架构与 CPU 分配](architecture/architecture.md) |
 | 复现优先级反转、锁交接和 IPC 继承 | [同核竞争](architecture/rt-policy.md) · [跨核服务与线程恢复](architecture/rt-service.md) |
 | 查看测试命令、历史数据和验收条件 | [实时验证与构建复测](architecture/rt-validation.md) · [性能测试规划](benchmark-plan.md) · [初期硬实时评估](hard-realtime-assessment.md) |
-| 准备 BeagleBone Black | [板级配置与镜像检查](boards/beaglebone_black.md) · [GPIO 实验台](architecture/rt-validation.md#bbb-实验台的时间合同) |
+| 准备 BeagleBone Black | [板级配置与镜像检查](boards/beaglebone_black.md) · [硬件验收](boards/bbb-rt.md) · [GPIO 实验台](architecture/rt-validation.md#bbb-实验台的时间合同) |
 | 确定下一阶段工作 | [当前待办与验收条件](todo.md) · [架构路线图](architecture/qnx-roadmap.md) |
 
 ## 实时实验怎么选

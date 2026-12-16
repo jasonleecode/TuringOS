@@ -46,7 +46,7 @@ ENTRY=rt-service ./build.sh --board virt all
 | 重链受影响程序并打包 | `ENTRY=native-shell ./build.sh --board virt --pkg klog` |
 | 冷构建与增量回归 | `tests/host/ci_build_smoke.sh`，使用独立测试目录 |
 
-`allnoconfig` 关闭可选产品包。关闭 `PKG_NATIVE_SHELL` 后默认生成 `minimal`，仍可用 `ENTRY` 指定其他入口。内核、用户态和发布文件按板型隔离。`rt-service` 与 `control-recovery` 另用 `kernel_virt_service` 目录构建实验内核。两者分别在各自入口目录发布 `fiasco`。测试版管理器与驱动通过 Make 的 `vpath` 复用源文件，目标文件保存在独立的构建目录。
+`allnoconfig` 关闭可选产品包。关闭 `PKG_NATIVE_SHELL` 后默认生成 `minimal`，仍可用 `ENTRY` 指定其他入口。内核、用户态和发布文件按板型隔离。`rt-service` 与 `control-recovery` 另用 `kernel_virt_service` 目录构建实验内核。BBB 的 `bbb-rt-gpio` 和 `bbb-rt-stress` 在 `kernel_arm_service` 启用 AM335x 单次比较定时器。四个实验入口均在各自目录发布 `fiasco`。测试版管理器与驱动通过 Make 的 `vpath` 复用源文件，目标文件保存在独立的构建目录。
 
 重复执行相同命令时，构建器核对源码、工具、环境和输出记录。设置 `TURINGOS_FAST_BUILD=0` 可强制执行完整的 Make 依赖检查。内核版本时间默认取内核提交时间，可用 `SOURCE_DATE_EPOCH` 和 `KBUILD_BUILD_VERSION` 指定时间和编号。
 

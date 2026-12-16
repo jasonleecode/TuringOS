@@ -1,2 +1,2 @@
 #pragma once
-void test_irq();
+void test_irq(unsigned cpu = 1);

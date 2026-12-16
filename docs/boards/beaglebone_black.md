@@ -1,6 +1,6 @@
 # BeagleBone Black (AM335x) 适配说明
 
-[文档导航](../README.md) · [板级配置](../../conf/boards/bbb/board.conf) · [GPIO 实验台](../architecture/rt-validation.md#bbb-实验台的时间合同)
+[文档导航](../README.md) · [实时硬件验收](bbb-rt.md) · [板级配置](../../conf/boards/bbb/board.conf) · [GPIO 实验台](../architecture/rt-validation.md#bbb-实验台的时间合同)
 
 当前已完成镜像构建和 ELF 结构检查。AM335x 需要在真实 BBB 上验证启动和外设时序。通用串口入口为 `bbb-native-shell`，专用的 `bbb-rt-gpio` 会改变 GPIO 引脚方向，使用前请阅读实验台的接线与验收条件。
 
@@ -36,7 +36,7 @@ readelf -l "${BUILD_OUT:-build}/artifacts/bbb/bbb-native-shell/bootstrap.elf"
 
 **l4mk 子模块：**
 - `l4mk/conf/platforms/omap3_am33xx.conf`
-  - RAM 基址 `0x80000000`（256 MB），UART0 `0x44e09000`，GPIO1 `0x4804c000`，I2C1 `0x4802a000`
+  - RAM 基址 `0x80000000`（512 MiB），UART0 `0x44e09000`，GPIO1 `0x4804c000`，I2C1 `0x4802a000`
 
 **驱动包：**
 - `pkg/drivers/i2c-driver/server/src/am335x.h` — AM335x I2C 控制器驱动（基于 TRM SPRUH73 Ch21）
@@ -52,11 +52,12 @@ readelf -l "${BUILD_OUT:-build}/artifacts/bbb/bbb-native-shell/bootstrap.elf"
 | 外设 | 基址 | IRQ | 时钟寄存器 |
 |------|------|-----|-----------|
 | UART0 | 0x44E09000 | 72 | CM_WKUP + 0xB4 |
-| GPIO1 | 0x4804C000 | 96 | CM_PER + 0xAC |
+| GPIO1 | 0x4804C000 | 98 | CM_PER + 0xAC |
 | I2C1 | 0x4802A000 | 71 | CM_PER + 0x48 |
 | McSPI0 | 0x48030000 | 65 | CM_PER + 0x4C |
 | RTC | 0x44E3E000 | 75 | CM_WKUP（已上电） |
-| Timer1（1ms）| — | 67 | CM_PER + 0x80 |
+| DMTIMER1（普通内核） | 0x44E31000 | 67 | CM_WKUP + 0xC4 |
+| DMTIMER2（实时实验） | 0x48040000 | 68 | CM_PER + 0x80 |
 
 ---
 

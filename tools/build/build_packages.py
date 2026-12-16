@@ -13,13 +13,15 @@ def prepare_submodules(root, names=("l4re", "l4mk")):
     # upstream. Never reset a submodule or overwrite local edits.
     for name in names:
         apply_patch(root, name, name)
+        if name == "kernel":
+            apply_patch(root, name, "kernel-am33xx")
         if name == "l4mk":
             apply_patch(root, name, "l4mk-layout")
 
 
 def apply_patch(root, name, filename):
     repo = root / name
-    patch = root / "patches" / (filename + ".patch")
+    patch = (root / "patches" / (filename + ".patch")).resolve()
     git = ["git", "-C", repo]
     if subprocess.run(git + ["apply", "--reverse", "--check", patch],
                       stderr=subprocess.DEVNULL).returncode == 0:

@@ -1,0 +1,612 @@
+diff --git a/src/kern/arm/32/ivt.S b/src/kern/arm/32/ivt.S
+index cef8d411a..1c0253ad4 100644
+--- a/src/kern/arm/32/ivt.S
++++ b/src/kern/arm/32/ivt.S
+@@ -139,8 +139,21 @@
+ .endif
+ #endif
+ .endm
++/* Instrument only the BBB lab image. Save user registers and keep AAPCS
++ * stack alignment for entries from both user and kernel mode. */
++.macro bbb_trace target
++#ifdef CONFIG_AM33XX_RT
++        push    {r0-r4, r12, lr}
++        mov     r4, sp
++        bic     sp, sp, #7
++        bl      \target
++        mov     sp, r4
++        pop     {r0-r4, r12, lr}
++#endif
++.endm
+ .macro  switch_to_kernel adjust atomic_fixup not_svc
+ 	__switch_to_kernel r14 \adjust \atomic_fixup \not_svc
++        bbb_trace bbb_mask_begin
+ .endm
+ 
+ /*************************************************************************
+@@ -150,6 +163,7 @@
+  * \post `sp` points to the top of the stack (pops the return frame)
+  */
+ .macro 	return_from_exception
++        bbb_trace bbb_mask_end
+ 	ldr	lr, [sp, #RF(PSR,0)]		@ Unstack SPSR
+ 	tst	lr, #0x0f			@ Mask all but relevant mode bits
+ 	add	sp, sp, #RF_SIZE		@ SP to top of stack
+@@ -244,6 +258,7 @@
+ .type fast_ret_from_irq, #function
+ fast_ret_from_irq:
+ 2:	disable_irqs
++        bbb_trace bbb_mask_end
+ 	mpu_kernel_leave 1, (13*4)
+ 	ldmia	sp!, {r0 - r12}
+ 	add	sp, sp, #(RF_SIZE)
+diff --git a/src/kern/arm/32/kip-time.S b/src/kern/arm/32/kip-time.S
+index 10d06b248..bf12ffca0 100644
+--- a/src/kern/arm/32/kip-time.S
++++ b/src/kern/arm/32/kip-time.S
+@@ -92,7 +92,14 @@
+         .global kip_time_fn_read_us_end
+ #define KIP_VAL(v) kip_time_fn_read_us + OFFS__ ##v - OFFS__KIP_FN_READ_US
+ kip_time_fn_read_us:
+-#ifdef CONFIG_SYNC_CLOCK
++#ifdef CONFIG_AM33XX_RT
++        /* Cortex-A8 lacks CNTVCT. Keep the timer MMIO kernel-only. */
++        mov     ip, r5
++        mov     r5, #1
++        mov     r0, #32
++        svc     #0
++        mov     r5, ip
++#elif defined(CONFIG_SYNC_CLOCK)
+         read_sync_and_convert KIP_VAL(KIP_SCALER_TIME_STAMP_TO_US),\
+                               KIP_VAL(KIP_SHIFT_TIME_STAMP_TO_US)
+ #else
+@@ -117,7 +124,14 @@ kip_time_fn_read_us_end:
+         .global kip_time_fn_read_ns_end
+ #define KIP_VAL(v) kip_time_fn_read_ns + OFFS__ ##v - OFFS__KIP_FN_READ_NS
+ kip_time_fn_read_ns:
+-#ifdef CONFIG_SYNC_CLOCK
++#ifdef CONFIG_AM33XX_RT
++        /* Cortex-A8 lacks CNTVCT. Keep the timer MMIO kernel-only. */
++        mov     ip, r5
++        mov     r5, #1
++        mov     r0, #33
++        svc     #0
++        mov     r5, ip
++#elif defined(CONFIG_SYNC_CLOCK)
+         read_sync_and_convert KIP_VAL(KIP_SCALER_TIME_STAMP_TO_NS),\
+                               KIP_VAL(KIP_SHIFT_TIME_STAMP_TO_NS)
+ #else
+diff --git a/src/kern/arm/32/mem_op.cpp b/src/kern/arm/32/mem_op.cpp
+index 6c58cf37b..425acf4df 100644
+--- a/src/kern/arm/32/mem_op.cpp
++++ b/src/kern/arm/32/mem_op.cpp
+@@ -94,6 +94,8 @@ Mem_op::__arm_kmem_cache_maint(Op_cache op, void const *kstart, void const *kend
+ // ------------------------------------------------------------------------
+ IMPLEMENTATION [arm && !cpu_virt]:
+ 
++#include "timer.h"
++
+ PRIVATE static inline void
+ Mem_op::__arm_mem_cache_maint(Op_cache op, void const *start, void const *end)
+ { __arm_kmem_cache_maint(op, start, end); }
+@@ -169,6 +171,8 @@ Mem_op::arm_mem_cache_maint(Op_cache op, void const *start, void const *end)
+ // ------------------------------------------------------------------------
+ IMPLEMENTATION [arm && !cpu_virt]:
+ 
++#include "timer.h"
++
+ PUBLIC static void
+ Mem_op::arm_mem_access(Mword *r)
+ {
+@@ -223,6 +227,15 @@ Mem_op::arm_mem_access(Mword *r)
+ extern "C" void sys_arm_mem_op()
+ {
+   Entry_frame *e = current()->regs();
++#ifdef CONFIG_AM33XX_RT
++  if (e->r[0] >= 0x20 && e->r[0] <= 0x25)
++    {
++      auto t = Timer::bbb_read(e->r[0]);
++      e->r[0] = t;
++      e->r[1] = t >> 32;
++      return;
++    }
++#endif
+   if (e->r[0] & 0x10) [[unlikely]]
+     Mem_op::arm_mem_access(e->r);
+   else
+diff --git a/src/kern/arm/bsp/omap/Kconfig b/src/kern/arm/bsp/omap/Kconfig
+index da29c55f7..70ad0db4e 100644
+--- a/src/kern/arm/bsp/omap/Kconfig
++++ b/src/kern/arm/bsp/omap/Kconfig
+@@ -45,3 +45,12 @@ config PF_OMAP5_5432EVM
+ 	  Choose for OMAP5432EVM.
+ 
+ endchoice
++
++config AM33XX_RT
++	bool "BBB 24 MHz DMTIMER2 timebase and bounded compare events"
++	depends on PF_OMAP3_AM33XX
++	select HAS_SYNC_CLOCK
++	select SYNC_CLOCK
++	select HAS_ONE_SHOT
++	select ONE_SHOT
++	default n
+diff --git a/src/kern/arm/bsp/omap/pic-arm-omap3.cpp b/src/kern/arm/bsp/omap/pic-arm-omap3.cpp
+index fdcf76cf9..9f934fc1d 100644
+--- a/src/kern/arm/bsp/omap/pic-arm-omap3.cpp
++++ b/src/kern/arm/bsp/omap/pic-arm-omap3.cpp
+@@ -34,6 +34,8 @@ IMPLEMENTATION [arm && pf_omap3]:
+ #include "io.h"
+ #include "irq_chip_generic.h"
+ #include "irq_mgr.h"
++#include "panic.h"
++#include "am33xx_rt.h"
+ #include "mmio_register_block.h"
+ 
+ #include <cstdio>
+@@ -69,22 +71,25 @@ Irq_chip_arm_omap3::Irq_chip_arm_omap3()
+ {
+   // Reset
+   write<Mword>(2, INTCPS_SYSCONFIG);
+-  while (!read<Mword>(INTCPS_SYSSTATUS))
+-    ;
++  for (unsigned tries = 0; !(read<Mword>(INTCPS_SYSSTATUS) & 1); ++tries)
++    if (tries == 1000000)
++      panic("INTC reset timeout");
+ 
+   // auto-idle
+-  write<Mword>(1, INTCPS_SYSCONFIG);
++  write<Mword>(TAG_ENABLED(am33xx_rt) ? 0 : 1, INTCPS_SYSCONFIG);
+ 
+   // disable treshold
+   write<Mword>(0xff, INTCPS_TRESHOLD);
+ 
+-  // set priority for each interrupt line, lets take 0x20
+-  // setting bit0 to 0 means IRQ (1 would mean FIQ)
+-  for (int m = 0; m < Pic::Num_irqs; ++m)
+-    write<Mword>(0x20 << 2, INTCPS_ILRm_base + (4 * m));
++  // ILR bit 0 remains clear (IRQ). Smaller numbers win arbitration.
++  for (unsigned m = 0; m < Pic::Num_irqs; ++m)
++    {
++      unsigned priority = TAG_ENABLED(pf_omap3_am33xx) ? Am33::priority(m) : 32;
++      write<Mword>(priority << 2, INTCPS_ILRm_base + 4 * m);
++    }
+ 
+   // mask all interrupts
+-  for (int n = 0; n < 3; ++n)
++  for (int n = 0; n < Pic::Num_irqs / 32; ++n)
+     write<Mword>(0xffffffff, INTCPS_MIR_SETn_base + 0x20 * n);
+ }
+ 
+@@ -93,7 +98,7 @@ void
+ Irq_chip_arm_omap3::mask(Mword irq) override
+ {
+   assert(cpu_lock.test());
+-  write<Mword>(1 << (irq & 31), INTCPS_MIR_SETn_base + (irq & 0xe0));
++  write<Mword>(1U << (irq & 31), INTCPS_MIR_SETn_base + (irq & 0xe0));
+ }
+ 
+ PUBLIC
+@@ -101,7 +106,7 @@ void
+ Irq_chip_arm_omap3::mask_and_ack(Mword irq) override
+ {
+   assert(cpu_lock.test());
+-  write<Mword>(1 << (irq & 31), INTCPS_MIR_SETn_base + (irq & 0xe0));
++  write<Mword>(1U << (irq & 31), INTCPS_MIR_SETn_base + (irq & 0xe0));
+   write<Mword>(1, INTCPS_CONTROL);
+ }
+ 
+@@ -117,7 +122,7 @@ void
+ Irq_chip_arm_omap3::unmask(Mword irq) override
+ {
+   assert(cpu_lock.test());
+-  write<Mword>(1 << (irq & 31), INTCPS_MIR_CLEARn_base + (irq & 0xe0));
++  write<Mword>(1U << (irq & 31), INTCPS_MIR_CLEARn_base + (irq & 0xe0));
+ }
+ 
+ static Static_object<Irq_mgr_single_chip<Irq_chip_arm_omap3> > mgr;
+@@ -131,19 +136,46 @@ void Pic::init()
+ PUBLIC inline
+ Unsigned32 Irq_chip_arm_omap3::pending()
+ {
++  if constexpr (TAG_ENABLED(pf_omap3_am33xx))
++    {
++      // SIR_IRQ latches one active IRQ. The upper bits flag a spurious IRQ.
++      unsigned sir = Am33::active(read<Mword>(0x40));
++      if (sir == Pic::Num_irqs)
++        {
++          write<Mword>(1, INTCPS_CONTROL);
++          return Pic::Num_irqs;
++        }
++      return sir;
++    }
+   for (int n = 0; n < (Pic::Num_irqs >> 5); ++n)
+     {
+       unsigned long x = read<Mword>(INTCPS_PENDING_IRQn_base + 0x20 * n);
+       for (int i = 0; i < 32; ++i)
+-        if (x & (1 << i))
++        if (x & (1U << i))
+           return i + n * 32;
+     }
+   return 0;
+ }
+ 
++#ifdef CONFIG_AM33XX_RT
++extern "C" void bbb_gpio_event();
++#endif
++
+ extern "C"
+ void irq_handler()
+ {
++  if constexpr (TAG_ENABLED(pf_omap3_am33xx))
++    {
++      auto n = mgr->c.pending();
++#ifdef CONFIG_AM33XX_RT
++      if (n == 98) bbb_gpio_event();
++#endif
++      if (n < Pic::Num_irqs)
++        mgr->c.handle_irq<Irq_chip_arm_omap3>(n, 0);
++      // Finish posted ACK before restoring the CPU interrupt mask.
++      asm volatile("dsb sy" ::: "memory");
++      return;
++    }
+   Unsigned32 i;
+   while ((i = mgr->c.pending()))
+     mgr->c.handle_irq<Irq_chip_arm_omap3>(i, 0);
+diff --git a/src/kern/arm/bsp/omap/timer-arm-omap3.cpp b/src/kern/arm/bsp/omap/timer-arm-omap3.cpp
+index 8b3ed26a2..7ca2de026 100644
+--- a/src/kern/arm/bsp/omap/timer-arm-omap3.cpp
++++ b/src/kern/arm/bsp/omap/timer-arm-omap3.cpp
+@@ -17,7 +17,7 @@ private:
+   static Static_object<Timer_omap_1mstimer> _timer;
+ };
+ 
+-INTERFACE [arm && pf_omap3_am33xx]: //----------------------------------------
++INTERFACE [arm && pf_omap3_am33xx && !am33xx_rt]: //----------------------------------------
+ 
+ #include "timer_omap_1mstimer.h"
+ #include "timer_omap_gentimer.h"
+@@ -51,7 +51,7 @@ private:
+   static Static_object<Timer_omap_gentimer> _gentimer;
+ };
+ 
+-IMPLEMENTATION [pf_omap3]: // ------------------------------------------------
++IMPLEMENTATION [pf_omap3 && !am33xx_rt]: // ------------------------------------------------
+ 
+ Static_object<Timer_omap_1mstimer> Timer::_timer;
+ 
+@@ -78,7 +78,7 @@ Timer::acknowledge()
+ }
+ 
+ // -----------------------------------------------------------------------
+-IMPLEMENTATION [arm && pf_omap3_am33xx]:
++IMPLEMENTATION [arm && pf_omap3_am33xx && !am33xx_rt]:
+ 
+ #include "kmem_mmio.h"
+ #include "mem_layout.h"
+@@ -120,3 +120,200 @@ void Timer::acknowledge()
+   else
+     _gentimer->acknowledge();
+ }
++
++// AM335x lab kernel. DMTIMER2 is both a free-running clock and compare source.
++INTERFACE [am33xx_rt]:
++
++EXTENSION class Timer
++{
++public:
++  static unsigned irq() { return 68; }
++  static Unsigned64 bbb_ticks();
++  static Unsigned64 bbb_read(unsigned op);
++  static void acknowledge();
++};
++
++IMPLEMENTATION [am33xx_rt]:
++
++#include "kmem_mmio.h"
++#include "panic.h"
++#include "am33xx_rt.h"
++#include "processor.h"
++#include <cstdio>
++
++namespace {
++volatile unsigned *timer2, *wkup;
++unsigned pll, m2;
++Unsigned64 ticks, gpio_ns;
++unsigned masked_at, max_masked, max_late, compare_at;
++unsigned lock_at, max_lock, lock_samples;
++bool measuring, locked, armed;
++
++inline volatile unsigned &reg(unsigned offset) { return timer2[offset / 4]; }
++
++void wait_bits(volatile unsigned &v, unsigned mask, unsigned expected)
++{
++  for (unsigned i = 0; i != 1000000; ++i)
++    if ((v & mask) == expected) return;
++  panic("BBB clock/timer timeout");
++}
++
++void check_opp()
++{
++  if (!(wkup[0x20/4] & 1) || (wkup[0x88/4] & 7) != 7
++      || pll != wkup[0x2c/4] || m2 != wkup[0xa8/4])
++    panic("BBB MPU PLL unlocked or OPP changed");
++}
++}
++
++// Single CPU. Never acquire cpu_lock from the clock or its instrumentation.
++IMPLEMENT
++Unsigned64 Timer::bbb_ticks()
++{
++  if (!timer2) return 0;
++  unsigned psr;
++  asm volatile("mrs %0, cpsr; cpsid i" : "=r"(psr) :: "memory");
++  ticks = Am33::extend(ticks, reg(0x3c));
++  auto value = ticks;
++  if (!(psr & 128)) asm volatile("cpsie i" ::: "memory");
++  return value;
++}
++
++IMPLEMENT
++Unsigned64 Timer::bbb_read(unsigned op)
++{
++  if (op == 0x25) return (Unsigned64(lock_samples) << 32) | max_lock;
++  if (op == 0x24)
++    {
++      // Expose only readiness, never arbitrary PRCM access to userland.
++      auto cm = wkup - 0x400/4;
++      unsigned offsets[] = {0x24, 0x2c, 0xbc, 0xe8, 0x4d4};
++      for (unsigned off : offsets)
++        if ((cm[off/4] & 0x30003) != 2) return 0;
++      return (cm[0xc00/4] & 2) ? 0 : 0x42424231;
++    }
++  if (op == 0x23) return gpio_ns;
++  if (op == 0x22)
++    return (Unsigned64(max_late) << 32) | max_masked;
++  auto t = bbb_ticks();
++  return op == 0x20 ? ts_to_us(t) : ts_to_ns(t);
++}
++
++extern "C" void bbb_gpio_event()
++{
++  gpio_ns = Timer::ts_to_ns(Timer::bbb_ticks());
++}
++
++extern "C" void bbb_mask_begin()
++{
++  if (timer2 && !measuring)
++    {
++      masked_at = reg(0x3c);
++      measuring = true;
++    }
++}
++
++extern "C" void bbb_lock_begin()
++{
++  bbb_mask_begin();
++  if (measuring && !locked)
++    {
++      lock_at = reg(0x3c);
++      locked = true;
++    }
++}
++
++extern "C" void bbb_mask_end()
++{
++  if (measuring)
++    {
++      unsigned now = reg(0x3c);
++      if (locked)
++        {
++          unsigned held = now - lock_at;
++          if (held > max_lock) max_lock = held;
++          ++lock_samples;
++          locked = false;
++        }
++      unsigned d = now - masked_at;
++      if (d > max_masked) max_masked = d;
++      measuring = false;
++    }
++}
++
++IMPLEMENT_OVERRIDE
++Unsigned64 Timer::time_stamp() { return bbb_ticks(); }
++
++IMPLEMENT_OVERRIDE
++Irq_chip::Mode Timer::irq_mode() { return Irq_chip::Mode::F_level_high; }
++
++IMPLEMENT
++void Timer::init(Cpu_number)
++{
++  auto status = static_cast<volatile unsigned *>(Kmem_mmio::map(0x44e10040, 4));
++  if (((*status >> 22) & 3) != 1) panic("BBB requires 24 MHz SYSBOOT");
++  auto cm = static_cast<volatile unsigned *>(Kmem_mmio::map(0x44e00000, 0x1000));
++  wkup = cm + 0x400/4;
++  pll = wkup[0x2c/4];
++  m2 = wkup[0xa8/4];
++  check_opp();
++  cm[0x508/4] = 1; // CLK_M_OSC, 24 MHz on BBB
++  cm[0x80/4] = 2;
++  wait_bits(cm[0x508/4], 3, 1);
++  wait_bits(cm[0x80/4], 0x30003, 2);
++  timer2 = static_cast<volatile unsigned *>(Kmem_mmio::map(0x48040000, 0x1000));
++  reg(0x10) = 1;
++  wait_bits(reg(0x10), 1, 0);
++  reg(0x10) = 4; // no idle
++  reg(0x54) = 0; // synchronous writes, no posted register hazards
++  reg(0x30) = 7;
++  reg(0x28) = 7;
++  reg(0x34) = 0;
++  reg(0x40) = 0;
++  reg(0x3c) = 0;
++  reg(0x38) = 0x43; // compare, auto-reload, start
++  _scaler_shift_ts_to_ns->init(24000000, 1000000000);
++  _scaler_shift_ts_to_us->init(24000000, 1000000);
++  _scaler_shift_us_to_ts->init(1000000, 24000000);
++  for (unsigned i = 0; !reg(0x3c); ++i)
++    if (i == 1000000) panic("DMTIMER2 stopped");
++  printf("BBB_RT timer=2 hz=24000000 irq=68 gpio=98 pll=%x m2=%x\n", pll, m2);
++}
++
++IMPLEMENT
++void Timer::update_timer(Unsigned64 wakeup)
++{
++  // Keep a maintenance wakeup even in idle. 60 s is below half a wrap.
++  reg(0x30) = 1;
++  for (unsigned retry = 0; retry != 6; ++retry)
++    {
++      auto t = bbb_ticks();
++      auto now = ts_to_us(t);
++      compare_at = Am33::compare(unsigned(t), now, wakeup, retry);
++      reg(0x4c) = compare_at;
++      reg(0x28) = 1;
++      reg(0x2c) = 1;
++      // Never lose a match racing the TMAR write/status clear.
++      unsigned counter = reg(0x3c);
++      if (Am33::pending(compare_at, counter, reg(0x28)))
++        {
++          armed = true;
++          return;
++        }
++      reg(0x30) = 1;
++    }
++  panic("DMTIMER2 missed compare");
++}
++
++IMPLEMENT
++void Timer::acknowledge()
++{
++  unsigned d = reg(0x3c) - compare_at;
++  if (armed && int(d) >= 0 && d > max_late) max_late = d;
++  armed = false;
++  reg(0x30) = 1;
++  reg(0x28) = 1;
++  reg(0x20) = 0;
++  (void)bbb_ticks();
++  check_opp();
++}
+diff --git a/src/kern/clock-generic.cpp b/src/kern/clock-generic.cpp
+index eba04e625..18e6f8ac8 100644
+--- a/src/kern/clock-generic.cpp
++++ b/src/kern/clock-generic.cpp
+@@ -9,7 +9,7 @@ protected:
+ };
+ 
+ // ------------------------------------------------------------------------
+-IMPLEMENTATION:
++IMPLEMENTATION [!am33xx_rt]:
+ 
+ #include "kip.h"
+ 
+@@ -31,3 +31,15 @@ Clock::us(Time t)
+ {
+   return t;
+ }
++
++IMPLEMENTATION [am33xx_rt]:
++
++#include "timer.h"
++
++IMPLEMENT inline NEEDS["timer.h"]
++Clock::Counter Clock::read_counter() const
++{ return Timer::bbb_ticks(); }
++
++IMPLEMENT inline NEEDS["timer.h"]
++Cpu_time Clock::us(Time t)
++{ return Timer::ts_to_us(t); }
+diff --git a/src/kern/config.cpp b/src/kern/config.cpp
+index d29889c92..acde517ff 100644
+--- a/src/kern/config.cpp
++++ b/src/kern/config.cpp
+@@ -58,7 +58,7 @@ public:
+     Warn_level = CONFIG_WARN_LEVEL,
+ 
+     Scheduler_one_shot = TAG_ENABLED(one_shot),
+-    One_shot_min_interval_us = 200,
++    One_shot_min_interval_us = TAG_ENABLED(am33xx_rt) ? 10 : 200,
+ #ifdef CONFIG_SCHED_GRANULARITY
+     Rcu_grace_period = CONFIG_SCHED_GRANULARITY,
+ #else
+diff --git a/src/kern/cpu_lock-generic.cpp b/src/kern/cpu_lock-generic.cpp
+index 020cd56fa..49aec3baa 100644
+--- a/src/kern/cpu_lock-generic.cpp
++++ b/src/kern/cpu_lock-generic.cpp
+@@ -1,3 +1,8 @@
++INTERFACE [am33xx_rt]:
++
++extern "C" void bbb_lock_begin();
++extern "C" void bbb_mask_end();
++
+ /**
+  * Generic implementation of the CPU lock.
+  * This implementation uses Proc::cli and
+@@ -15,12 +20,18 @@ IMPLEMENT inline NEEDS ["processor.h"]
+ void Cpu_lock::lock()
+ {
+   Proc::cli();
++#ifdef CONFIG_AM33XX_RT
++  bbb_lock_begin();
++#endif
+ }
+ 
+ IMPLEMENT inline NEEDS ["processor.h"]
+ void
+ Cpu_lock::clear()
+ {
++#ifdef CONFIG_AM33XX_RT
++  bbb_mask_end();
++#endif
+   Proc::sti();
+ }
+ 
+diff --git a/src/lib/libk/arm/processor-arm.cpp b/src/lib/libk/arm/processor-arm.cpp
+index fa9db96ca..257e41b83 100644
+--- a/src/lib/libk/arm/processor-arm.cpp
++++ b/src/lib/libk/arm/processor-arm.cpp
+@@ -218,6 +218,11 @@ void Proc::pause()
+ IMPLEMENT static inline
+ void Proc::halt()
+ {
++#ifdef CONFIG_AM33XX_RT
++  // Lab mode keeps the CPU awake, preserving the firmware's fixed OPP.
++  asm volatile("yield" ::: "memory");
++  return;
++#endif
+   Status f = cli_save();
+   asm volatile("dsb sy \n\t"
+                "isb sy \n\t"
+diff --git a/src/lib/libk/arm/am33xx_rt.h b/src/lib/libk/arm/am33xx_rt.h
+new file mode 100644
+index 000000000..90020a4a1
+--- /dev/null
++++ b/src/lib/libk/arm/am33xx_rt.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++// Pure AM335x arbitration and timer arithmetic. Also exercised by host tests.
++namespace Am33 {
++constexpr unsigned priority(unsigned line)
++{
++  return line == 68 || line == 67 ? 2   // DMTIMER2 or legacy timer
++       : line == 98 ? 4                 // GPIO1A
++       : line >= 20 && line <= 27 ? 12  // PRU events
++       : line == 72 ? 60 : 32;          // UART0 below ordinary devices
++}
++constexpr unsigned active(unsigned sir)
++{ return (sir & ~0x7fu) ? 128 : sir; }
++
++constexpr unsigned long long extend(unsigned long long prev, unsigned low)
++{ return prev + unsigned(low - unsigned(prev)); }
++
++constexpr unsigned compare(unsigned low, unsigned long long now,
++                           unsigned long long wakeup, unsigned retry)
++{
++  auto delta = wakeup > now ? wakeup - now : 0;
++  unsigned cycles = delta > 60000000 ? 1440000000 : unsigned(delta) * 24;
++  unsigned guard = 48u << retry; // 2 us, then back off on a missed match
++  return low + (cycles > guard ? cycles : guard);
++}
++
++constexpr bool pending(unsigned deadline, unsigned counter, unsigned status)
++{ return int(deadline - counter) > 0 || (status & 1); }
++}

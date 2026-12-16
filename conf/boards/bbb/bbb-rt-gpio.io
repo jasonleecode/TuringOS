@@ -3,7 +3,7 @@ Io.hw_add_devices(function()
   gpio1 = Io.Hw.Device(function()
     compatible = { "turingos,rt-gpio" };
     Resource.reg0 = Io.Res.mmio(0x4804c000, 0x4804cfff);
-    Resource.irq0 = Io.Res.irq(96, Io.Resource.Irq_type_level_high);
+    Resource.irq0 = Io.Res.irq(98, Io.Resource.Irq_type_level_high);
   end)
 end)
 local hw = Io.system_bus()

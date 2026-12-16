@@ -79,7 +79,9 @@ def main(mode, directory, board, key, *args):
     out = Path(directory)
     stamp = out / f".last-build-{board}.json"
     trees = [out / f"kernel_{key}", out / f"l4re_{key}", out / "artifacts" / board]
-    if board == "virt" and {"rt-service", "control-recovery"}.intersection(args):
+    entry = args[2 if mode == "save" else 1]
+    if ((board == "virt" and entry in {"rt-service", "control-recovery"})
+            or (board == "bbb" and entry in {"bbb-rt-gpio", "bbb-rt-stress"})):
         trees[0] = out / f"kernel_{key}_service"
     if mode == "check":
         current = inputs(out, board, args)

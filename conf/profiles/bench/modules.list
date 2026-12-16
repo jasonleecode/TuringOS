@@ -154,3 +154,12 @@ module rtmgr
 module rt-policy
 module rt-service
 module rtmgr-stall
+
+entry rt-affinity
+moe rt-affinity.cfg
+module domains.lua
+module l4re
+module ned
+module io
+module rt-irq.io
+module rt-policy

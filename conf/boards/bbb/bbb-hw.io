@@ -10,12 +10,12 @@ Io.hw_add_devices(function()
     Resource.irq0 = Io.Res.irq(72, Io.Resource.Irq_type_level_high);
   end)
 
-  -- GPIO bank 1 (AM335x TRM: base 0x4804C000, IRQ 96)
+  -- GPIO bank 1 (AM335x TRM: base 0x4804C000, IRQ 98)
   -- Used for DS18B20 one-wire temperature sensor
   gpio1 = Io.Hw.Device(function()
     compatible = { "ti,omap3-gpio" };
     Resource.reg0 = Io.Res.mmio(0x4804c000, 0x4804cfff);
-    Resource.irq0 = Io.Res.irq(96, Io.Resource.Irq_type_level_high);
+    Resource.irq0 = Io.Res.irq(98, Io.Resource.Irq_type_level_high);
   end)
 
   -- I2C1 (AM335x TRM: base 0x4802A000, IRQ 71)

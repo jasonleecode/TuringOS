@@ -9,15 +9,15 @@
 #include <l4/vbus/vbus.h>
 #include <cstdint>
 
-void test_irq()
+void test_irq(unsigned cpu)
 {
   auto env = L4Re::Env::env();
   auto outside = l4_sched_param(85);
-  outside.affinity = l4_sched_cpu_set(0, 0, 1);
-  if (Bench::online_cpus() != 2
+  outside.affinity = l4_sched_cpu_set(cpu ^ 1u, 0, 1);
+  if (Bench::online_cpus() != (1u << cpu)
       || l4_error(env->scheduler()->run_thread(env->main_thread(), outside)) != -L4_EINVAL)
     Bench::fail("IRQ affinity");
-  Bench::schedule(pthread_self(), 85, 1);
+  Bench::schedule(pthread_self(), 85, cpu);
 
   auto bus = env->get_cap<L4vbus::Vbus>("vbus");
   L4vbus::Device dev;
@@ -106,5 +106,5 @@ void test_irq()
   }
   rtc[Mask] = 0;
   if (sample.is_valid()) printf("RT_ALARM PASS seconds=%u id=%llu\n", seconds, id);
-  puts("RT_IRQ PASS cpu=1 alarms=3 outside_denied=1");
+  printf("RT_IRQ PASS cpu=%u alarms=3 outside_denied=1\n", cpu);
 }

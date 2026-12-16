@@ -13,3 +13,14 @@ module ned
 module io
 module bbb-rt-gpio.io
 module rt-loop
+
+entry bbb-rt-stress
+moe bbb-rt-stress.cfg
+module domains.lua
+module l4re
+module ned
+module io
+module bbb-rt-gpio.io
+module bbb-lab.io
+module bbb-lab
+module rt-loop

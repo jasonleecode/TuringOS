@@ -36,15 +36,15 @@ def result(output, pattern):
     return tuple(map(int, matches[0].groups()))
 
 
-def boot_with_irq(entry):
+def boot_with_irq(entry, cpu=1):
     with tempfile.TemporaryDirectory() as directory:
         trace = Path(directory) / "gic.log"
         policy = boot(entry, trace)
         targets = re.findall(r"gic_acknowledge_irq cpu (\d+) acknowledged irq 34\b",
                              trace.read_text())
-        if targets != ["1"] * 3:
-            raise RuntimeError(f"expected three IRQ 34 acknowledgements on CPU 1, got {targets}")
-    result(policy, "RT_IRQ PASS cpu=1 alarms=3 outside_denied=1")
+        if targets != [str(cpu)] * 3:
+            raise RuntimeError(f"expected three IRQ 34 acknowledgements on CPU {cpu}, got {targets}")
+    result(policy, f"RT_IRQ PASS cpu={cpu} alarms=3 outside_denied=1")
     return policy
 
 

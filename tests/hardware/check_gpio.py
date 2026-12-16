@@ -46,12 +46,61 @@ def verify(rows, uncertainty):
                 uncertainty_ns=uncertainty, deadline_ns=DEADLINE_NS)
 
 
+def trace(log, worst_event, profile):
+    """Correlate by sequence only. Instrument and guest clocks need not agree."""
+    def one(pattern):
+        matches = re.findall(pattern, log)
+        if len(matches) != 1:
+            raise ValueError(f"missing or duplicate record {pattern}")
+        return matches[0]
+
+    pll, div = one(r"BBB_RT timer=2 hz=24000000 irq=68 gpio=98 pll=([0-9a-fA-F]+) m2=([0-9a-fA-F]+)\b")
+    used, irqs = map(int, one(r"BBB_BUDGET grant_us=500 used_us=(\d+) irq=(\d+)\b"))
+    masked, late, stress = map(int, one(
+        r"BBB_TIMING masked_ticks=(\d+) late_ticks=(\d+) faults=0 stress=([01])\b"))
+    lock, count = map(int, one(r"BBB_LOCK max_ticks=(\d+) samples=(\d+)\b"))
+    if not count or not 0 < lock <= masked:
+        raise ValueError("missing or inconsistent CPU lock measurements")
+    one(r"BBB_CONTROLLER faults=0\b")
+    if not masked or not 500 <= used <= 1000 or not irqs:
+        raise ValueError("missing mask sample or invalid budget expiry")
+    mode = "stress" if stress else "baseline"
+    if profile and mode != profile:
+        raise ValueError("unexpected experiment")
+    data = dict(profile=mode, pll=pll, divider=div, budget_us=used,
+                max_masked_ticks=masked, max_compare_late_ticks=late, timer_hz=24_000_000,
+                max_cpu_lock_ticks=lock, cpu_lock_samples=count)
+    if stress:
+        copies = int(one(r"BBB_LAB PASS copies=(\d+) bytes=16384 reports=34 pru=1002 watchdog=stopped\b"))
+        if copies < 33:
+            raise ValueError("incomplete stress load")
+        data["dma_bytes"] = 16384 * copies
+    elif "BBB_LAB " in log:
+        raise ValueError("unexpected lab driver")
+    samples = re.findall(r"BBB_EDGE (\d+) (\d+) (\d+) (\d+)\b", log)
+    if len(samples) != COUNT or log.count("BBB_EDGE ") != COUNT:
+        raise ValueError("incomplete dispatch trace")
+    names = ["dispatch_to_user_ns", "control_ns", "output_ns"]
+    maxima = [0, 0, 0]
+    for expected, values in enumerate(samples, 1):
+        seq, *parts = map(int, values)
+        if seq != expected or not 0 < sum(parts) <= DEADLINE_NS:
+            raise ValueError(f"invalid dispatch trace at {expected}")
+        maxima = list(map(max, maxima, parts))
+        if seq == worst_event:
+            data["at_worst_external_event"] = dict(zip(names, parts))
+    data["individual_maxima"] = dict(zip(names, maxima))
+    return data
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("capture", type=Path)
     p.add_argument("--serial", type=Path, required=True)
     p.add_argument("--image", type=Path, required=True)
     p.add_argument("--board-id", required=True)
+    p.add_argument("--profile", choices=("baseline", "stress"),
+                   help="require complete kernel, budget, driver and per-edge evidence")
     p.add_argument("--model", type=Path, help="also check a board-specific response-time model")
     p.add_argument("--uncertainty-ns", type=int, required=True)
     args = p.parse_args()
@@ -68,6 +117,16 @@ def main():
             p.error("expected timestamp_ns,channel,level")
         try:
             result = verify(rows, args.uncertainty_ns)
+        except ValueError as error:
+            p.error(str(error))
+    # Preserve pre-instrumentation captures, but never downgrade an instrumented run.
+    image = args.image.read_bytes()
+    if args.profile or "BBB_" in log or b"BBB_EDGE " in image:
+        try:
+            expected = "stress" if b"BBB_LAB PASS" in image else "baseline"
+            if args.profile and expected != args.profile:
+                p.error("image and required profile disagree")
+            result["trace"] = trace(log, result["worst_event"], expected)
         except ValueError as error:
             p.error(str(error))
     result["board"] = args.board_id

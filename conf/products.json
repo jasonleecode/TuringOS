@@ -225,6 +225,14 @@
       "io/io"
     ]
   },
+  "rt-affinity": {
+    "profile": "bench",
+    "board": "virt",
+    "packages": [
+      "benchmark/rt-policy",
+      "io/io"
+    ]
+  },
   "rt-policy": {
     "profile": "bench",
     "board": "virt",
@@ -247,6 +255,15 @@
     "packages": [
       "benchmark/rt-loop",
       "io/io"
+    ]
+  },
+  "bbb-rt-stress": {
+    "profile": "rt",
+    "board": "bbb",
+    "packages": [
+      "benchmark/rt-loop",
+      "io/io",
+      "bbb-lab"
     ]
   }
 }

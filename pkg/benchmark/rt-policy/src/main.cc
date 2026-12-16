@@ -142,6 +142,23 @@ int main(int argc, char **argv)
 {
   if (argc != 2) Bench::fail("role");
   auto role = argv[1];
+  if (!strcmp(role, "irq0")) { test_irq(0); return 0; }
+  if (!strcmp(role, "isolated")) {
+    auto env = L4Re::Env::env();
+    auto outside = l4_sched_param(1);
+    outside.affinity = l4_sched_cpu_set(0, 0, 1);
+    if (Bench::online_cpus() != 2 || env->get_cap<void>("vbus").is_valid()
+        || l4_error(env->scheduler()->run_thread(env->main_thread(), outside)) != -L4_EINVAL)
+      Bench::fail("load isolation");
+    Bench::schedule(pthread_self(), 1, 1);
+    auto until = now_us() + 4000000;
+    volatile unsigned work = 0;
+    do {
+      for (unsigned i = 0; i < 1024; ++i) work = work * 33 + i;
+    } while (now_us() < until);
+    puts("RT_ISOLATED PASS cpu=1 denied=1");
+    return 0;
+  }
   if (!strcmp(role, "irq")) { test_irq(); return 0; }
   if (Bench::online_cpus() != 1) Bench::fail("shared CPU domain");
   auto env = L4Re::Env::env();

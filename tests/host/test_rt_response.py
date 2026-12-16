@@ -9,7 +9,7 @@ import unittest
 
 HARDWARE = Path(__file__).resolve().parents[1] / "hardware"
 sys.path.insert(0, str(HARDWARE))
-from check_gpio import COUNT, DEADLINE_NS, PERIOD_NS
+from check_gpio import COUNT, DEADLINE_NS, PERIOD_NS, trace
 from rt_response import analyze
 
 
@@ -42,6 +42,24 @@ class ResponseTest(unittest.TestCase):
                         dict(interference=[{}]), dict(path_wcet_ns=1800000)]:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.evaluate(**changes)
+
+    def test_board_trace(self):
+        log = ("BBB_RT timer=2 hz=24000000 irq=68 gpio=98 pll=1234 m2=1\n"
+               "BBB_BUDGET grant_us=500 used_us=525 irq=1\n"
+               "BBB_LOCK max_ticks=4 samples=32\n"
+               "BBB_TIMING masked_ticks=7 late_ticks=16 faults=0 stress=0\n"
+               "BBB_CONTROLLER faults=0\n")
+        log += "".join(f"BBB_EDGE {i} 50 {i} 70\n" for i in range(1, COUNT+1))
+        self.assertEqual(trace(log, 77, "baseline")["at_worst_external_event"]["control_ns"], 77)
+        stress = log.replace("stress=0", "stress=1")
+        success = "BBB_LAB PASS copies=20000 bytes=16384 reports=34 pru=1002 watchdog=stopped\n"
+        self.assertEqual(trace(stress+success, 1, "stress")["dma_bytes"], 20000*16384)
+        for bad in (log.replace("EDGE 1 ", "EDGE 2 "), log.replace("used_us=525", "used_us=1200"),
+                    log.replace("max_ticks=4", "max_ticks=12"),
+                    log.replace("faults=0", "faults=1"), log.replace("98 pll", "96 pll"),
+                    log + success, log + log, stress, stress + success.replace("20000", "1")):
+            with self.assertRaises(ValueError):
+                trace(bad, 1, None)
 
     def test_cli(self):
         with tempfile.TemporaryDirectory() as directory:
