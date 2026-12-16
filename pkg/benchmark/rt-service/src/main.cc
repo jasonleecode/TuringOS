@@ -290,27 +290,120 @@ void reader(bool high)
   printf("RT_READER PASS priority=%u seconds=%u\n", high ? 80u : 15u, data);
 }
 
+void receive_at_65(Client const &server, unsigned expected)
+{
+  Message m{};
+  check(server.receive(m, end()), "pool receive");
+  Kernel_budget k{};
+  if (m.data != expected || !k.capture(self()) || k.priority != 65)
+    Bench::fail("pool priority or payload", m.data);
+}
+
+std::atomic<bool> registered{false};
+
+void *first_worker(void *)
+{
+  Client first(gate("first"));
+  check(first.join(self(), end()), "first admission");
+  registered = true;
+  receive_at_65(first, 41);
+  check(first.lock(3, end()), "lost owner");
+  // An outstanding request still donates priority while this worker owns
+  // the lock. Neither the donation nor the lock may renew the CPU grant.
+  Kernel_budget k{};
+  auto limit = now_us() + 150000;
+  do {
+    auto next = now_us() + 500;
+    while (now_us() < next) {}
+    if (!k.capture(self()) || k.grant != 9600 || k.grants != 1)
+      Bench::fail("donation changed grant");
+    if (now_us() > limit) Bench::fail("budget bypass");
+  } while (k.priority != 1);
+  if (k.stops != 1 || k.used < k.grant || status(first).priority != 1)
+    Bench::fail("inherited priority bypass");
+  // The participant scheduler caps the requested priority at one. Even a
+  // correctly encoded grant from this path must leave the balance intact.
+  auto p = l4_sched_param(65, 0xb7142580u);
+  p.affinity = l4_sched_cpu_set(1, 0, 1);
+  auto thread = L4::Cap<L4::Thread>(self());
+  check(l4_error(L4Re::Env::env()->scheduler()->run_thread(thread, p)), "scheduler ceiling");
+  if (!k.capture(self()) || k.grants != 1 || k.used < k.grant || k.priority != 1)
+    Bench::fail("unauthorized grant");
+  // No reply, retire, TLS destructor or other signal to rtmgr. Joining
+  // this pthread destroys the L4 thread and revokes the manager's mapping.
+  return nullptr;
+}
+
+void *caller(void *)
+{
+  Client c(gate("caller"));
+  check(c.join(self(), end()), "caller admission");
+  unsigned answer = 0;
+  auto start = now_us();
+  int rc = c.send(41, answer, end());
+  if (rc != ECONNRESET) Bench::fail("lost request", rc);
+  auto delay = now_us() - start;
+  check(c.send(42, answer, end()), "replacement call");
+  if (answer != 43) Bench::fail("stale reply", answer);
+  check(c.retire(end()), "caller exit");
+  printf("RT_POOL PASS priority=65 depleted=1 reset=1 replay=0 poisoned=1 request_us=%llu\n",
+         (unsigned long long)delay);
+  return nullptr;
+}
+
+void pool(Client const &backup)
+{
+  auto worker = Bench::start(first_worker, nullptr);
+  auto until = end();
+  while (!registered) {
+    if (now_us() >= until) Bench::fail("first worker startup");
+    Bench::sleep_until_us(now_us() + 500);
+  }
+  check(backup.join(self(), end()), "backup admission");
+  auto client = Bench::start(caller, nullptr);
+  Bench::join(worker);
+  receive_at_65(backup, 42);
+  if (backup.try_lock(3, end()) != ENOTRECOVERABLE) Bench::fail("unsafe handoff");
+  check(backup.reply(43, end()), "replacement reply");
+  Bench::join(client);
+}
+
 void burn(Client const &c)
 {
   prefault();
   Trace before{}, after{};
-  check(c.checkpoint(end()), "warmup");
+  Kernel_budget raw{};
+  if (!raw.capture(self()) || raw.grant != 4600) Bench::fail("initial kernel grant");
   if (!before.capture(self())) Bench::fail("fault counter start");
-  auto until = now_us() + 500000;
-  while (now_us() < until) {
-    check(c.checkpoint(end()), "replenishment");
+  // No rtmgr calls or voluntary checkpoints. Exercise switch-out/in first,
+  // then spin through multiple periods, reading only the kernel counters.
+  unsigned low = 0;
+  auto start = now_us();
+  for (unsigned i = 0; i < 4; ++i) {
     auto next = now_us() + 500;
     while (now_us() < next) {}
+    Bench::sleep_until_us(now_us() + 500);
+  }
+  while (now_us() - start < 500000) {
+    auto next = now_us() + 10000;
+    while (now_us() < next) {}
+    if (!raw.capture(self()) || raw.grant != 4600) Bench::fail("kernel accounting");
+    if (raw.priority == 1) {
+      if (raw.used < raw.grant) Bench::fail("premature demotion");
+      ++low;
+    } else if (raw.priority != 50) Bench::fail("unexpected burn priority");
   }
   if (!after.capture(self())) Bench::fail("fault counter end");
   unsigned faults = after.pager_faults - before.pager_faults;
   if (faults) Bench::fail("steady pager faults", faults);
   printf("RT_MEMORY PASS initial=%u steady=%u\n", before.pager_faults, faults);
   auto info = status(c);
-  if (!info.throttles || !info.renewals || !info.foreground_peak_us)
-    Bench::fail("sporadic accounting");
-  printf("RT_SPORADIC PASS throttles=%u renewals=%u foreground_us=%llu background_us=%llu\n",
-         info.throttles, info.renewals, (unsigned long long)info.foreground_peak_us,
+  if (!info.background_us || info.throttles < raw.stops || !info.renewals ||
+      info.foreground_peak_us < raw.peak || !low || !raw.interrupts)
+    Bench::fail("kernel budget enforcement");
+  printf("RT_KERNEL_BUDGET PASS limit_us=5000 reserve_us=400 grant_us=%u peak_us=%u "
+         "stops=%u irq=%u grants=%u low=%u background_us=%llu\n",
+         raw.grant, raw.peak, raw.stops, raw.interrupts, raw.grants, low,
          (unsigned long long)info.background_us);
 }
 }
@@ -322,6 +415,7 @@ int main(int argc, char **argv)
   if (!strcmp(role, "sched")) { test_scheduling(); return 0; }
   Client c(gate("policy"));
   if (!strcmp(role, "device")) device(c);
+  else if (!strcmp(role, "pool")) pool(c);
   else {
     check(c.join(self(), end()), "client admission");
     if (!strcmp(role, "burn")) burn(c);

@@ -1,5 +1,6 @@
 #pragma once
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 
 // One serial dispatcher owns all state. No allocation or unbounded walk in
@@ -12,7 +13,9 @@ struct Budget {
   unsigned limit = 0, period = 0;
   Time next = 0, baseline = 0, peak = 0, last = 0;
   Time foreground = 0, background = 0, peak_foreground = 0;
-  unsigned throttles = 0, renewals = 0, sporadic = 0;
+  enum { Fixed, Sporadic, Kernel };
+  unsigned throttles = 0, renewals = 0, mode = Fixed, reserve = 0;
+  bool refill = false;
   // Charge at observation time. Merging at the later instant can delay
   // replenishment but cannot grant execution credit early.
   struct Credit { Time due = 0, amount = 0; };
@@ -22,8 +25,35 @@ struct Budget {
   Time debt = 0, observed = 0;
   bool low = false, project = true;
 
+  bool kernel() const { return mode == Kernel; }
+
+  bool valid(unsigned quantum) const
+  {
+    if (limit > period || (!limit != !period)) return false;
+    if (kernel())
+      return limit && reserve < limit && limit <= 65535
+             && quantum <= 25500 && quantum % 100 == 0;
+    return !reserve && (mode == Fixed || (mode == Sporadic && limit))
+           && (quantum >> 24) != 0xb7;
+  }
+
+  // The scheduler proxy forwards legacy quantum unchanged. A zero credit
+  // changes priority without resetting the thread's remaining allowance.
+  unsigned quantum_arg(unsigned quantum) const
+  {
+    if (!kernel()) return quantum;
+    return 0xb7000000u | ((quantum / 100) << 16) | (refill ? limit - reserve : 0);
+  }
+
+  void granted(Time now)
+  {
+    refill = false;
+    next = now + period;
+  }
+
   void start(Time now, Time consumed)
   {
+    refill = kernel();
     observed = now;
     next = now + period;
     baseline = last = consumed;
@@ -33,20 +63,43 @@ struct Budget {
   // before this instant. A preempted thread is charged only for CPU time.
   Time sample_at(Time tick, bool parked) const
   {
-    if (parked) return next;
+    if (kernel() && refill) return UINT64_MAX;
+    if (kernel() || parked) return next;
     if (next < tick) tick = next;
     if (!low && project) {
-      Time exhausted = observed + (limit - (sporadic ? debt : foreground));
+      Time exhausted = observed + (limit - (mode == Sporadic ? debt : foreground));
       if (exhausted < tick) tick = exhausted;
     }
     return tick;
+  }
+
+  // The kernel owns depletion. Never issue catch-up grants or award extra
+  // credit on a priority change, a wakeup or a status request.
+  bool observe(Time now, Time consumed, unsigned used, unsigned stops,
+               unsigned high_water, Time total)
+  {
+    if (!kernel() || consumed < last || now < observed || total < foreground) return false;
+    observed = now;
+    last = consumed;
+    foreground = total;
+    peak_foreground = peak = high_water;
+    throttles = stops;
+    background = consumed - baseline > total ? consumed - baseline - total : 0;
+    // A low-priority message may also run at one with credit remaining.
+    low = !refill && used >= limit - reserve;
+    if (!refill && now >= next) {
+      refill = true;
+      low = false;
+      ++renewals;
+    }
+    return true;
   }
 
   // Budget limits *elevated priority* execution. Account all CPU work,
   // including execution at background priority after exhaustion.
   bool sample(Time now, Time consumed)
   {
-    if (!limit || consumed < last || now < observed) return false;
+    if (kernel() || !limit || consumed < last || now < observed) return false;
     observed = now;
     Time delta = consumed - last;
     // A short remaining credit can expire in wall time before the client
@@ -58,7 +111,7 @@ struct Budget {
     if (foreground > peak_foreground) peak_foreground = foreground;
     Time used = consumed - baseline;
     if (used > peak) peak = used;
-    if (sporadic) {
+    if (mode == Sporadic) {
       while (size && credits[head].due <= now) {
         debt -= credits[head].amount;
         head = (head + 1) % Capacity;
@@ -99,7 +152,7 @@ struct Budget {
 
 struct Actor {
   unsigned base = 0, effective = 0, server = None, locks = 0;
-  unsigned cpu = 0, quantum = 0;
+  unsigned cpu = 0, quantum = 0, pool = 0;
   // One outstanding request per private gate. Keep an expired server slot
   // until its matching reply so late replies cannot hit a newer request.
   enum State { Idle, Queued, Selected } state = Idle;
@@ -109,6 +162,42 @@ struct Actor {
   Budget budget{};
   unsigned dependency = None, waiting = Locks;
   Time deadline = 0, order = 0, parked_until = 0;
+
+  unsigned priority() const
+  { return budget.low ? 1 : (message_priority ? message_priority : base); }
+
+  // Parse complete fields only. A truncated budget declaration must not
+  // silently fall back to the shorter, unbudgeted admission format.
+  bool configure(char const *s, char (&gate)[16], unsigned count)
+  {
+    unsigned n = 0;
+    while (*s && *s != ':') {
+      if (n >= sizeof(gate) - 1) return false;
+      gate[n++] = *s++;
+    }
+    if (!n) return false;
+    gate[n] = 0;
+    unsigned target = 0;
+    unsigned *fields[] = {&base, &target, &locks, &budget.limit, &budget.period,
+                          &cpu, &quantum, &budget.mode, &budget.reserve, &pool};
+    n = 0;
+    for (auto field : fields) {
+      if (!*s) break;
+      if (*s++ != ':' || *s < '0' || *s > '9') return false;
+      unsigned value = 0;
+      do {
+        unsigned digit = *s++ - '0';
+        if (value > (UINT_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+      } while (*s >= '0' && *s <= '9');
+      *field = value;
+      ++n;
+    }
+    if (*s || (n != 5 && n < 8) || (budget.kernel() && n < 9)) return false;
+    if (target > count || pool > Clients || !budget.valid(quantum)) return false;
+    server = target ? target - 1 : None;
+    return true;
+  }
 
   void cancel()
   {
@@ -121,7 +210,52 @@ struct Actor {
 
 class Policy {
   unsigned owner[Locks];
+  bool poisoned[Locks]{};
   Time ticket = 0;
+
+  bool cycle(unsigned id, unsigned target) const
+  {
+    for (unsigned depth = 0; target != None; ++depth) {
+      if (id == target || depth >= Clients) return true;
+      target = actor[target].dependency;
+    }
+    return false;
+  }
+
+  bool member(unsigned target, unsigned i) const
+  {
+    return target == i || (actor[target].pool && actor[target].pool == actor[i].pool);
+  }
+
+  // Only brokered messages may move to another worker. Explicit Begin
+  // still names the exact receiver of the application's own IPC.
+  int route(unsigned id, unsigned &best) const
+  {
+    unsigned target = actor[id].server;
+    if (target == None) return EPERM;
+    best = None;
+    bool unavailable = false, cyclic = false;
+    unsigned cost = ~0u;
+    for (unsigned i = 0; i < Clients; ++i) {
+      if (!member(target, i)) continue;
+      auto const &s = actor[i];
+      if (!s.active) {
+        unavailable |= !s.retired;
+        continue;
+      }
+      if (cycle(id, i)) { cyclic = true; continue; }
+      unsigned rank = s.listening ? 0 : 1;
+      if (s.serving != None || s.dependency != None || s.parked_until) ++rank;
+      for (auto const &peer : actor)
+        if (peer.state == Actor::Queued && peer.dependency == i) ++rank;
+      if (rank < cost) {
+        cost = rank;
+        best = i;
+      }
+    }
+    if (best != None) return 0;
+    return cyclic ? EDEADLK : (unavailable ? EAGAIN : ECONNRESET);
+  }
 
   int wait(unsigned id, unsigned target, unsigned lock, Time now, Time until)
   {
@@ -131,11 +265,7 @@ class Policy {
     if (target >= Clients) return EAGAIN;
     if (actor[target].retired) return ECONNRESET;
     if (!actor[target].active) return EAGAIN;
-    unsigned n = target;
-    for (unsigned depth = 0; n != None; ++depth) {
-      if (id == n || depth >= Clients) return EDEADLK;
-      n = actor[n].dependency;
-    }
+    if (cycle(id, target)) return EDEADLK;
     auto &a = actor[id];
     a.dependency = target;
     a.deadline = until;
@@ -170,7 +300,15 @@ public:
     for (auto &a : actor) {
       if (a.dependency != None && now >= a.deadline) a.cancel();
       if (a.listening && now >= a.listening) a.listening = 0;
-      a.effective = a.budget.low ? 1 : (a.message_priority ? a.message_priority : a.base);
+    }
+    for (unsigned i = 0; i < Clients; ++i) {
+      auto &a = actor[i];
+      // Keep the reply slot occupied for a late reply, but revoke an
+      // expired/dead caller's priority as soon as its dependency is gone.
+      if (a.serving != None && (actor[a.serving].state != Actor::Selected
+          || actor[a.serving].dependency != i))
+        a.message_priority = 0;
+      a.effective = a.priority();
     }
     // Always rebuild from the base. This also revokes transitive boosts on
     // timeout, unlock and reply. An exhausted actor cannot borrow a boost.
@@ -225,7 +363,10 @@ public:
 
   int submit(unsigned id, unsigned data, Time now, Time until)
   {
-    int rc = begin(id, now, until);
+    unsigned target;
+    int rc = route(id, target);
+    if (rc) return rc;
+    rc = wait(id, target, Locks, now, until);
     if (rc) return rc;
     actor[id].state = Actor::Queued;
     actor[id].payload = data;
@@ -244,7 +385,7 @@ public:
     unsigned best = None;
     for (unsigned i = 0; i < Clients; ++i) {
       auto const &a = actor[i];
-      if (a.state != Actor::Queued || a.dependency != server) continue;
+      if (a.state != Actor::Queued || !member(a.server, server) || cycle(i, server)) continue;
       if (best == None || a.effective > actor[best].effective
           || (a.effective == actor[best].effective && a.order < actor[best].order))
         best = i;
@@ -257,7 +398,10 @@ public:
     auto &s = actor[server];
     s.listening = 0;
     s.serving = id;
-    s.message_priority = actor[id].effective;
+    // Temporary donations propagate through the graph and can be revoked
+    // independently of the priority carried by this message.
+    s.message_priority = actor[id].priority();
+    actor[id].dependency = server;
     actor[id].state = Actor::Selected;
   }
 
@@ -283,6 +427,7 @@ public:
   int lock(unsigned id, unsigned m, Time now, Time until, bool attempt = false)
   {
     if (m >= Locks || !(actor[id].locks & (1u << m))) return EPERM;
+    if (poisoned[m]) return ENOTRECOVERABLE;
     if (until <= now) return ETIMEDOUT;
     if (actor[id].dependency != None) return EBUSY;
     if (owner[m] == None) {
@@ -326,23 +471,43 @@ public:
   // A departing server must never leave a queued sender or a lock owner
   // behind. The pthread backend publishes recovery state before this call.
   template<class Deliver, class Reject>
-  void abandon(unsigned id, Time now, Deliver deliver, Reject reject)
+  void abandon(unsigned id, Time now, Deliver deliver, Reject reject, bool lost = false)
   {
     auto &a = actor[id];
     a.cancel();
     a.listening = a.parked_until = 0;
     a.serving = None;
+    a.message_priority = 0;
     a.active = false;
     a.retired = true;
     for (unsigned i = 0; i < Clients; ++i) {
       auto &peer = actor[i];
       if (peer.dependency != id || peer.waiting != Locks) continue;
+      unsigned target;
+      if (peer.state == Actor::Queued && peer.deadline > now && !route(i, target)) {
+        peer.dependency = target;
+        continue;
+      }
       bool pending = peer.state != Actor::Idle;
       peer.cancel();
-      if (pending) reject(i);
+      if (pending) reject(i, ECONNRESET);
     }
-    for (unsigned m = 0; m < Locks; ++m)
-      if (owner[m] == id) unlock(id, m, now, deliver);
+    for (unsigned m = 0; m < Locks; ++m) {
+      if (owner[m] != id) continue;
+      if (!lost) {
+        unlock(id, m, now, deliver);
+        continue;
+      }
+      // No TLS destructor published the health of the protected data.
+      // Never hand an unverified critical section to another thread.
+      owner[m] = None;
+      poisoned[m] = true;
+      for (unsigned i = 0; i < Clients; ++i)
+        if (actor[i].waiting == m) {
+          actor[i].cancel();
+          reject(i, ENOTRECOVERABLE);
+        }
+    }
     recompute(now);
   }
 };

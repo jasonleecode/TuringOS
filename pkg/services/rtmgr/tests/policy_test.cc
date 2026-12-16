@@ -110,6 +110,53 @@ static void budget()
   assert(!b.sample(420, 120));
 }
 
+static void kernel_budget()
+{
+  char gate[16];
+  Actor worker;
+  assert(worker.configure("first:20:0:8:10000:500000:1:2000:2:400:1", gate, Clients));
+  assert(worker.pool == 1 && worker.budget.kernel() && worker.budget.reserve == 400);
+  assert(Actor{}.configure("old:20:0:0:0:0", gate, Clients));
+  assert(Actor{}.configure("fifo:20:0:0:0:0:0:4294967295:0", gate, Clients));
+  assert(!Actor{}.configure("bad:20:0:0:0:0:0:4294967296:0", gate, Clients));
+  assert(!Actor{}.configure("bad:20:0:0:0:0:garbage", gate, Clients));
+  assert(!Actor{}.configure("bad:20:0:0:5000:50000:0:2000:2", gate, Clients));
+  assert(!Actor{}.configure("bad:20:0:0:5000:50000:0:2000:2:-1", gate, Clients));
+  assert(!Actor{}.configure("bad:20:0:0:5000:50000:0:2000:2:400:1:", gate, Clients));
+  auto p = group();
+  auto &b = p.actor[0].budget;
+  b.mode = Budget::Kernel;
+  assert(!b.valid(2000));
+  b.limit = 5000;
+  b.period = 50000;
+  b.reserve = 5000;
+  assert(!b.valid(2000));
+  b.reserve = 400;
+  assert(b.valid(2000) && !b.valid(25501) && !b.valid(1999));
+  b.start(1, 100);
+  assert(b.refill && b.quantum_arg(2000) == (0xb7140000u | 4600));
+  b.granted(5);
+  assert(!b.refill && b.quantum_arg(2000) == 0xb7140000u);
+  assert(p.next_event(1000) == 50005 && !b.sample(6, 101));
+  assert(!p.begin(1, 10, 500000));
+  assert(b.observe(5010, 5000, 4680, 1, 4680, 4680));
+  p.recompute(5010);
+  assert(p.actor[0].effective == 1 && b.throttles == 1 && b.background == 220);
+  assert(!b.refill && b.peak_foreground == 4680);
+  assert(!b.observe(5009, 5000, 4680, 1, 4680, 4680));
+  assert(!b.observe(5011, 5000, 4680, 1, 4680, 4679));
+  assert(b.observe(160000, 60000, 4680, 1, 4680, 4680));
+  assert(!b.low && b.refill && b.renewals == 1);
+  p.recompute(160000);
+  assert(p.actor[0].effective == 20);
+  b.granted(160100);
+  assert(p.next_event(160101) == 210100 && !b.refill);
+  assert(b.observe(160102, 60002, 2, 1, 4680, 4682) && !b.refill);
+  assert(b.observe(210101, 70000, 4620, 2, 4680, 9300) && b.refill);
+  assert(b.sample_at(210102, false) == UINT64_MAX);
+  assert(b.observe(210103, 70000, 4620, 2, 4680, 9300) && !b.low && b.refill);
+}
+
 static void messages()
 {
   auto p = group();
@@ -142,6 +189,7 @@ static void messages()
   assert(p.submit(2, 126, 21, 22) == EINPROGRESS);
   p.accept(1, 2);
   p.recompute(22);
+  assert(p.actor[1].effective == 30); // revoke on expiry, even before a late reply
   assert(p.submit(2, 127, 22, 30) == EINPROGRESS);
   assert(p.complete(1, to) == ETIMEDOUT);
   assert(p.best_sender(1) == 2 && p.actor[2].payload == 127);
@@ -152,7 +200,7 @@ static void messages()
 static void sporadic()
 {
   Budget b;
-  b.sporadic = 1;
+  b.mode = Budget::Sporadic;
   b.limit = 20;
   b.period = 100;
   b.start(0, 10);
@@ -180,7 +228,7 @@ static void departure()
   p.accept(0, 1);
   assert(p.submit(4, 99, 2, 20) == EINPROGRESS);
   unsigned rejected = 0;
-  auto fail = [&](unsigned i) { rejected |= 1u << i; };
+  auto fail = [&](unsigned i, int rc) { assert(rc == ECONNRESET); rejected |= 1u << i; };
   auto give = [](unsigned id, Time until) {
     assert(id == 2 && until == 50);
     return true;
@@ -193,6 +241,55 @@ static void departure()
   assert(p.actor[2].effective == 30 && p.busy(2));
   assert(!p.unlock(2, 0, 5, give));
   assert(p.submit(1, 22, 5, 20) == ECONNRESET);
+}
+
+static void workers()
+{
+  auto p = group();
+  p.actor[0].pool = p.actor[1].pool = 1;
+  for (unsigned i = 2; i <= 6; ++i) p.actor[i].server = 0;
+  assert(p.listen(1, 100) == EINPROGRESS);
+  assert(p.submit(2, 11, 1, 100) == EINPROGRESS && p.actor[2].dependency == 1);
+  p.accept(1, 2);
+  assert(p.submit(3, 12, 2, 100) == EINPROGRESS && p.actor[3].dependency == 0);
+  p.accept(0, 3);
+  assert(p.submit(4, 13, 3, 100) == EINPROGRESS);
+  assert(p.submit(5, 14, 4, 100) == EINPROGRESS);
+  p.recompute(4);
+  assert(p.actor[0].effective == 50 && p.actor[1].effective == 60);
+  assert(p.best_sender(0) == 5 && p.best_sender(1) == 5 && p.best_sender(7) == None);
+  assert(!p.lock(0, 0, 5, 100));
+  assert(p.lock(6, 0, 5, 100) == EINPROGRESS);
+  unsigned rejected = 0;
+  auto reject = [&](unsigned i, int rc) {
+    assert((i == 3 && rc == ECONNRESET) || (i == 6 && rc == ENOTRECOVERABLE));
+    rejected |= 1u << i;
+  };
+  auto give = [](unsigned, Time) { assert(false); return false; };
+  p.abandon(0, 6, give, reject, true);
+  assert(rejected == ((1u << 3) | (1u << 6)));
+  assert(p.actor[4].dependency == 1 && p.actor[4].payload == 13);
+  assert(p.actor[1].effective == 60 && p.lock(1, 0, 6, 100) == ENOTRECOVERABLE);
+  assert(p.begin(3, 7, 100) == ECONNRESET); // direct IPC cannot be rerouted
+  assert(p.submit(3, 15, 7, 100) == EINPROGRESS && p.actor[3].dependency == 1);
+  unsigned to;
+  assert(!p.complete(1, to) && to == 2);
+  p.accept(1, p.best_sender(1));
+  p.abandon(5, 8, give, reject, true);
+  assert(p.complete(1, to) == ETIMEDOUT && p.best_sender(1) == 4);
+  assert(p.actor[1].effective == 50);
+
+  auto nested = group();
+  assert(!nested.begin(2, 1, 5));
+  nested.recompute(1);
+  assert(nested.submit(1, 11, 2, 10) == EINPROGRESS);
+  nested.accept(0, 1);
+  nested.recompute(2);
+  assert(nested.actor[0].effective == 30);
+  nested.recompute(5);
+  assert(nested.actor[0].effective == 20); // nested transient boost revoked
+  nested.recompute(10);
+  assert(nested.actor[0].effective == 10);
 }
 
 static void resources()
@@ -222,10 +319,12 @@ static void resources()
 int main()
 {
   departure();
+  workers();
   messages();
   sporadic();
   resources();
   chain();
   handoff();
   budget();
+  kernel_budget();
 }

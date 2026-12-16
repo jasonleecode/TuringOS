@@ -1,20 +1,20 @@
 diff --git a/src/Kconfig b/src/Kconfig
-index e365cd620..fbbb1f0a0 100644
+index e365cd620..2a21ea245 100644
 --- a/src/Kconfig
 +++ b/src/Kconfig
 @@ -242,2 +242,10 @@ config SYNC_CLOCK
 
 +config TURINGOS_RT
 +	bool "TuringOS ARM virt scheduling and self-trace experiment"
-+	depends on ARM && SCHED_FIXED_PRIO && HAS_ONE_SHOT
++	depends on ARM && SCHED_FIXED_PRIO && ONE_SHOT
 +	default n
 +	help
-+	  Enable per-thread event buffers and the fixed-priority FIFO selector.
++	  Enable per-thread event buffers, execution budgets and FIFO selection.
 +	  Intended for the rt-service test image only.
 +
  config ONE_SHOT
 diff --git a/src/kern/context.cpp b/src/kern/context.cpp
-index 38053fd7b..ecd374aee 100644
+index 38053fd7b..5003b995f 100644
 --- a/src/kern/context.cpp
 +++ b/src/kern/context.cpp
 @@ -318,6 +318,20 @@ public:
@@ -38,12 +38,16 @@ index 38053fd7b..ecd374aee 100644
 
    /**
     * Update consumed CPU time during each context switch and when
-@@ -1173,6 +1187,11 @@ Context::_switch_exec_common(Context *t, Helping_mode mode)
+@@ -1173,6 +1187,15 @@ Context::_switch_exec_common(Context *t, Helping_mode mode)
    t->set_current_cpu(get_current_cpu());
    switch_fpu(t);
    update_consumed_time();
 +#ifdef CONFIG_TURINGOS_RT
 +  auto stamp = Timer::system_clock();
++  if (home_cpu() == current_cpu())
++    sched_context()->rt_leave(stamp);
++  if (t->home_cpu() == current_cpu())
++    t->sched_context()->rt_enter(stamp);
 +  rt_event(1, stamp);
 +  t->rt_event(2, stamp);
 +#endif
@@ -51,47 +55,170 @@ index 38053fd7b..ecd374aee 100644
    return switch_handle_drq();
  }
 diff --git a/src/kern/sched_context-fixed_prio.cpp b/src/kern/sched_context-fixed_prio.cpp
-index 73d727a66..4ef99b293 100644
+index 73d727a66..f0da6f2d0 100644
 --- a/src/kern/sched_context-fixed_prio.cpp
 +++ b/src/kern/sched_context-fixed_prio.cpp
-@@ -32,6 +32,10 @@ class Sched_context : public cxx::D_list_item
+@@ -10,6 +10,7 @@ INTERFACE [sched_fixed_prio]:
+ #include "types.h"
+ #include "globals.h"
+ #include "ready_queue_fp.h"
++#include "timeout.h"
+
+
+ class Sched_context : public cxx::D_list_item
+@@ -32,6 +33,13 @@ class Sched_context : public cxx::D_list_item
 
  public:
    typedef cxx::Sd_list<Sched_context> Fp_list;
 +#ifdef CONFIG_TURINGOS_RT
 +  // Reserved legacy quantum in the opt-in ARM experiment.
 +  bool fifo() const { return _fifo; }
++  void rt_enter(Unsigned64 now);
++  void rt_leave(Unsigned64 now, bool interrupt = false);
++  void rt_snapshot(Mword *out) const;
 +#endif
 
    class Ready_queue_base : public Ready_queue_fp<Sched_context>
    {
-@@ -48,6 +52,9 @@ public:
+@@ -48,6 +56,18 @@ public:
 
  private:
    unsigned short _prio;
 +#ifdef CONFIG_TURINGOS_RT
 +  bool _fifo = false;
++  // Independent of the RR timeslice, which may be donated or replenished.
++  struct Budget_timer final : Timeout
++  {
++    Sched_context *owner = nullptr;
++    Reschedule expired() override;
++  } _rt_timer;
++  Unsigned64 _rt_start = 0, _rt_total = 0;
++  Unsigned32 _rt_grant = 0, _rt_used = 0, _rt_peak = 0;
++  Unsigned32 _rt_stops = 0, _rt_irqs = 0, _rt_grants = 0;
 +#endif
    Unsigned64 _quantum;
    Unsigned64 _left;
 
-@@ -136,6 +143,10 @@ Sched_context::set(L4_sched_param const *_p)
+@@ -62,6 +82,78 @@ IMPLEMENTATION [sched_fixed_prio]:
+ #include "std_macros.h"
+ #include "config.h"
+
++IMPLEMENTATION [sched_fixed_prio && turingos_rt]:
++
++#include "timer.h"
++
++IMPLEMENT
++void
++Sched_context::rt_enter(Unsigned64 now)
++{
++  if (!_rt_grant || _rt_used >= _rt_grant || _prio <= 1)
++    return;
++  _rt_start = now;
++  _rt_timer.owner = this;
++  _rt_timer.set(now + (_rt_grant - _rt_used));
++}
++
++IMPLEMENT
++void
++Sched_context::rt_leave(Unsigned64 now, bool interrupt)
++{
++  if (!_rt_timer.owner)
++    return;
++  _rt_timer.owner = nullptr;
++  if (!interrupt)
++    _rt_timer.reset();
++  Unsigned64 elapsed = now - _rt_start;
++  _rt_total += elapsed;
++  // Report actual execution, including time waiting for the timer interrupt.
++  _rt_used = elapsed > 0xffffffffU - _rt_used ? 0xffffffffU : _rt_used + elapsed;
++  if (_rt_used > _rt_peak)
++    _rt_peak = _rt_used;
++  if (_rt_used < _rt_grant)
++    return;
++  ++_rt_stops;
++  if (interrupt)
++    ++_rt_irqs;
++  auto &queue = rq.current();
++  bool queued = in_ready_list();
++  if (queued)
++    queue.dequeue(this);
++  _prio = 1;
++  if (queued)
++    queue.enqueue(this, false);
++}
++
++IMPLEMENT
++Reschedule
++Sched_context::Budget_timer::expired()
++{
++  owner->rt_leave(Timer::system_clock(), true);
++  return Reschedule::Yes;
++}
++
++IMPLEMENT
++void
++Sched_context::rt_snapshot(Mword *out) const
++{
++  Unsigned64 delta = _rt_timer.owner ? Timer::system_clock() - _rt_start : 0;
++  Unsigned64 total = _rt_total + delta;
++  out[0] = 0x52544231;
++  out[1] = _prio;
++  out[2] = _rt_grant;
++  out[3] = _rt_used + delta;
++  out[4] = _rt_peak;
++  out[5] = _rt_stops;
++  out[6] = _rt_irqs;
++  out[7] = _rt_grants;
++  out[8] = static_cast<Unsigned32>(total);
++  out[9] = total >> 32;
++}
++
++IMPLEMENTATION [sched_fixed_prio]:
++
+
+ /**
+  * Constructor
+@@ -136,6 +228,32 @@ Sched_context::set(L4_sched_param const *_p)
          _prio = 255;
 
        _quantum = p->legacy_fixed_prio.quantum;
 +#ifdef CONFIG_TURINGOS_RT
 +      _fifo = _quantum == 0xffffffffU;
 +      if (_fifo) _quantum = Config::Default_time_slice;
++      // The legacy scheduler capability still authorizes the requested
++      // priority. 0xb7 | RR slice in 100 us | new credit in us.
++      // Credit zero updates inherited priority without renewing a grant.
++      if ((_quantum >> 24) == 0xb7)
++        {
++          unsigned grant = _quantum & 0xffffU;
++          _quantum = ((_quantum >> 16) & 255) * 100;
++          if (!_quantum)
++            _quantum = Config::Default_time_slice;
++          // A participant has a scheduler ceiling of one. It may lower
++          // itself, but cannot replace or erase an existing CPU grant.
++          if (grant && _prio > 1)
++            {
++              _rt_grant = grant;
++              _rt_used = 0;
++              ++_rt_grants;
++            }
++          else if (_prio > 1 && _rt_used >= _rt_grant)
++            _prio = 1;
++        }
++      else if (_prio > 1)
++        _rt_grant = 0;
 +#endif
        if (p->legacy_fixed_prio.quantum == 0)
          _quantum = Config::Default_time_slice;
        return;
-@@ -148,6 +159,9 @@ Sched_context::set(L4_sched_param const *_p)
+@@ -148,6 +266,11 @@ Sched_context::set(L4_sched_param const *_p)
        if (p->fixed_prio.prio > 255)
          _prio = 255;
 
 +#ifdef CONFIG_TURINGOS_RT
 +      _fifo = false;
++      if (_prio > 1)
++        _rt_grant = 0;
 +#endif
        _quantum = p->fixed_prio.quantum;
        if (p->fixed_prio.quantum == 0)
@@ -111,10 +238,10 @@ index 5e9ae5639..fcb26e2e4 100644
 
    assert (!(state() & Thread_ipc_mask));
 diff --git a/src/kern/thread_object.cpp b/src/kern/thread_object.cpp
-index a2d90a7fc..c593327aa 100644
+index a2d90a7fc..ff9047291 100644
 --- a/src/kern/thread_object.cpp
 +++ b/src/kern/thread_object.cpp
-@@ -719,8 +719,31 @@ Thread_object::handle_sys_thread_stats_remote(Drq *, Context *self, void *data)
+@@ -719,8 +719,47 @@ Thread_object::handle_sys_thread_stats_remote(Drq *, Context *self, void *data)
   */
  PRIVATE inline NOEXPORT
  L4_msg_tag
@@ -122,6 +249,22 @@ index a2d90a7fc..c593327aa 100644
 +Thread_object::sys_thread_stats(L4_msg_tag const &tag, Utcb const *utcb, Utcb *out)
  {
 +#ifdef CONFIG_TURINGOS_RT
++  // Read on the thread's home CPU. Do not export the event ring or any
++  // kernel address to a non-self caller holding the thread capability.
++  if (tag.words() == 2 && utcb->values[1] == 0x52544231)
++    {
++      Mword snapshot[10] = {};
++      if (home_cpu() == current_cpu())
++        sched_context()->rt_snapshot(snapshot);
++      else
++        drq([](Drq *, Context *self, void *data) {
++          self->sched_context()->rt_snapshot(static_cast<Mword *>(data));
++          return Drq::done();
++        }, snapshot);
++      for (unsigned i = 0; i < 10; ++i)
++        out->values[i] = snapshot[i];
++      return commit_result(0, 10);
++    }
 +  // A two-word self query is distinct from the public one-word CPU clock.
 +  if (tag.words() == 2 && (utcb->values[1] == 0x52545431 || utcb->values[1] == 0x52545432))
 +    {
@@ -177,3 +320,29 @@ index b804fae49..5e3f6fe96 100644
        if (handle_page_fault_pager(_pager, pfa, pf_info,
                                    L4_msg_tag::Label_page_fault))
          return 1;
+diff --git a/src/kern/thread.cpp b/src/kern/thread.cpp
+index ef9b6bc2b..dbf9f6d7d 100644
+--- a/src/kern/thread.cpp
++++ b/src/kern/thread.cpp
+@@ -644,6 +644,10 @@ Thread::set_sched_params(L4_sched_param const *p)
+
+   // this can actually access the ready queue of a CPU that is offline remotely
+   Sched_context::Ready_queue &rq = Sched_context::rq.cpu(home_cpu());
++#ifdef CONFIG_TURINGOS_RT
++  if (this == current())
++    sc->rt_leave(Timer::system_clock());
++#endif
+   rq.ready_dequeue(sched());
+
+   sc->set(p);
+@@ -654,6 +658,10 @@ Thread::set_sched_params(L4_sched_param const *p)
+
+   if (state() & Thread_ready_mask) // maybe we could omit enqueueing current
+     rq.ready_enqueue(sched());
++#ifdef CONFIG_TURINGOS_RT
++  if (this == current())
++    sc->rt_enter(Timer::system_clock());
++#endif
+ }
+
+ PUBLIC

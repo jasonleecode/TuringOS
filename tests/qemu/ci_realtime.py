@@ -72,15 +72,20 @@ def check_service():
             raise RuntimeError("reader did not receive the alarm sample")
     result(output, "RT_DEVICE PASS requests=6 peak=2 active=0 pi=15-80-10 timedout=1")
     result(output, "RT_ROBUST PASS owner_dead=2 repaired=1 poisoned=1")
+    recovery, = result(output, r"RT_POOL PASS priority=65 depleted=1 reset=1 replay=0 poisoned=1 request_us=(\d+)")
+    if not 0 < recovery < 200000:
+        raise RuntimeError("lost service recovery exceeded 200 ms")
     result(output, r"RT_MEMORY PASS initial=(\d+) steady=0")
     result(output, r"RT_SERVICE_MEMORY PASS initial=(\d+) steady=0")
     rr, late = result(output, r"RT_SCHED PASS cpu=1 fifo=2 rr=(\d+) timer_late_ns=(\d+)")
     if rr < 4 or late > 40000000:
         raise RuntimeError("rotation or one-shot timer regression")
-    low, restored, peak, background = result(
-        output, r"RT_SPORADIC PASS throttles=(\d+) renewals=(\d+) foreground_us=(\d+) background_us=(\d+)")
-    if not (0 < restored <= low and low - restored <= 1 and peak > 0):
-        raise RuntimeError("sporadic budget regression")
+    grant, peak, stops, irqs, grants, low, background = result(
+        output, r"RT_KERNEL_BUDGET PASS limit_us=5000 reserve_us=400 grant_us=(\d+) peak_us=(\d+) "
+                r"stops=(\d+) irq=(\d+) grants=(\d+) low=(\d+) background_us=(\d+)")
+    if not (grant == 4600 and grant <= peak <= 5000 and 3 <= irqs <= stops <= grants
+            and grants <= 12 and low and background):
+        raise RuntimeError("kernel CPU budget regression")
 
 
 def main():

@@ -27,10 +27,12 @@ def apply_patch(root, name, filename):
     # Upgrade only known blobs from a previous preparation. Everything else
     # in the delta must be pristine or already covered by the main patch.
     upgrades = {
-        "kernel": ("kernel-pager", {
-            "src/kern/context.cpp": "f593c956ce2dc8c294f80ce81c8d2fef7b86b33d",
-            "src/kern/thread_object.cpp": "89a519a1941b3c6d95c55eeff5ed7143dad64847",
-        }, ["src/kern/thread-pagefault.cpp"]),
+        "kernel": ("kernel-budget", {
+            "src/kern/context.cpp": "ecd374aee99c8769bf9516068fd99bcc3c52cfa0",
+            "src/kern/thread_object.cpp": "c593327aac32cf6d3ea05a297031add3830a54a3",
+            "src/kern/sched_context-fixed_prio.cpp": "4ef99b293f0b054be7de77556e03457dc51e8857",
+            "src/Kconfig": "fbbb1f0a0319b5fe16ed5c8244edcbe3bb5157a2",
+        }, ["src/kern/thread.cpp"]),
         "l4re": ("l4re-pi", {
             "libpthread/src/mutex.c": "5914f9bd7183021e43936ac653d0d6b573747ee3",
         }, ["libpthread/include/pthread.h", "l4re_vfs/include/impl/ns_fs_impl.h"]),
@@ -38,6 +40,18 @@ def apply_patch(root, name, filename):
     if filename in upgrades:
         delta, blobs, pristine = upgrades[filename]
         actual = subprocess.check_output(git + ["hash-object", *blobs], text=True)
+        if filename == "kernel" and actual.splitlines() == [
+                "f593c956ce2dc8c294f80ce81c8d2fef7b86b33d",
+                "89a519a1941b3c6d95c55eeff5ed7143dad64847",
+                blobs["src/kern/sched_context-fixed_prio.cpp"], blobs["src/Kconfig"]]:
+            # The pre-pager state needs both increments. Check every other
+            # touched file before applying the first one.
+            clean = [*pristine, "src/kern/thread-pagefault.cpp"]
+            exclude = ["--exclude=" + path for path in [*blobs, *clean]]
+            subprocess.run(git + ["apply", "--reverse", "--check", *exclude, patch], check=True)
+            subprocess.run(git + ["diff", "--quiet", "HEAD", "--", *clean], check=True)
+            subprocess.run(git + ["apply", root / "patches/kernel-pager.patch"], check=True)
+            actual = subprocess.check_output(git + ["hash-object", *blobs], text=True)
         if actual.splitlines() == list(blobs.values()):
             exclude = ["--exclude=" + path for path in [*blobs, *pristine]]
             subprocess.run(git + ["apply", "--reverse", "--check", *exclude, patch], check=True)
