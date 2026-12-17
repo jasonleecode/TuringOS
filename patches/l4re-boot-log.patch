@@ -1,0 +1,272 @@
+diff --git a/l4sys/include/kip.h b/l4sys/include/kip.h
+index f67a05a48..0b6a567f2 100644
+--- a/l4sys/include/kip.h
++++ b/l4sys/include/kip.h
+@@ -298,4 +298,11 @@ l4_kip_kernel_has_feature(l4_kernel_info_t const *kip, char const *str)
+   return 0;
+ }
+
++/** Keep full diagnostics with kernels that do not advertise a log mode. */
++L4_INLINE int
++l4_boot_verbose(void) L4_NOTHROW
++{
++  return !l4_kip_kernel_has_feature(l4_kip(), "turingos:verbose=0");
++}
++
+ #include <l4/sys/arch/kip.h>
+diff --git a/moe/server/src/boot_fs.cc b/moe/server/src/boot_fs.cc
+index 819c60e35..2ae5db909 100644
+--- a/moe/server/src/boot_fs.cc
++++ b/moe/server/src/boot_fs.cc
+@@ -155,14 +155,15 @@ private:
+ void
+ Moe::Boot_fs::init_stage2()
+ {
++  bool verbose = l4_boot_verbose();
+   auto *rom_ns = Moe::Moe_alloc::allocator()->make_obj<Moe::Name_space>();
+   L4::Cap<void> rom_ns_cap = object_pool.cap_alloc()->alloc(rom_ns, "moe-ns-rom");
+-  L4::cout << "MOE: rom name space cap -> " << rom_ns_cap << '\n';
++  if (verbose) L4::cout << "MOE: rom name space cap -> " << rom_ns_cap << '\n';
+   root_name_space()->register_obj("rom", 0, rom_ns);
+
+   auto *rwfs_ns = Moe::Moe_alloc::allocator()->make_obj<Moe::Name_space>();
+   L4::Cap<void> rwfs_ns_cap = object_pool.cap_alloc()->alloc(rwfs_ns, "moe-rwfs");
+-  L4::cout << "MOE: rwfs name space cap -> " << rwfs_ns_cap << '\n';
++  if (verbose) L4::cout << "MOE: rwfs name space cap -> " << rwfs_ns_cap << '\n';
+   root_name_space()->register_obj("rwfs", 0, rwfs_ns);
+
+   L4::Cap<void> object;
+@@ -226,16 +227,17 @@ Moe::Boot_fs::init_stage2()
+         {
+           rwfs_ns->register_obj(name, Entry::F_rw, rf);
+           dirinfo_rw.add(name);
+-          L4::cout << "   RWFS";
++          if (verbose) L4::cout << "   RWFS";
+         }
+       else
+         {
+           rom_ns->register_obj(name, 0, rf);
+           dirinfo_ro.add(name);
+-          L4::cout << "  ROMFS";
++          if (verbose) L4::cout << "  ROMFS";
+         }
+
+-      L4::cout << ": [" << reinterpret_cast<void*>(mod_start) << "-"
++      if (verbose)
++        L4::cout << ": [" << reinterpret_cast<void*>(mod_start) << "-"
+                << reinterpret_cast<void*>(mod_end) << "] " << object << " "
+                << name << "\n";
+     }
+diff --git a/moe/server/src/log.cc b/moe/server/src/log.cc
+index 40658ac5a..cdfd7ecf2 100644
+--- a/moe/server/src/log.cc
++++ b/moe/server/src/log.cc
+@@ -18,6 +18,9 @@
+ #include <stdarg.h>
+
+ static Moe::Log *last_log = 0;
++// Opt-in console format for service logs. Application streams keep the
++// original line prefix and terminal colour semantics.
++static constexpr unsigned Boot_log = 16;
+
+ class Pbuf
+ {
+@@ -117,24 +120,41 @@ Moe::Log::op_dispatch(l4_utcb_t *utcb, l4_msgtag_t tag, L4::Vcon::Rights)
+
+   while (len_msg > 0 && msg[0])
+     {
+-      if (color())
+-        ob.printf("\033[%s3%dm", (color() & 8) ? "01;" : "", (color() & 7));
+-      else
+-        ob.printf("\033[0m");
++      if (color() != Boot_log)
++        {
++          if (color())
++            ob.printf("\033[%s3%dm", (color() & 8) ? "01;" : "", (color() & 7));
++          else
++            ob.printf("\033[0m");
++        }
+
+       if (last_log != this)
+         {
+           if (last_log != 0)
+             ob.printf("\n");
+
+-          ob.outnstring(_tag, cxx::min<unsigned long>(_l, Max_tag));
+-          if (_l < Max_tag)
+-            ob.outnstring("             ", Max_tag-_l);
+-
+-          if (_in_line)
+-            ob.printf(": ");
++          if (color() == Boot_log)
++            {
++              unsigned long long us = l4_kip_clock(kip());
++              ob.printf("[%5llu.%06llu] ", us / 1000000, us % 1000000);
++              ob.outnstring(_tag, _l);
++              ob.printf(": ");
++              // Some services also include their own [tag] prefix.
++              if (!_in_line && len_msg >= _l + 3 && msg[0] == '['
++                  && !memcmp(msg + 1, _tag, _l)
++                  && msg[_l + 1] == ']' && msg[_l + 2] == ' ')
++                {
++                  msg += _l + 3;
++                  len_msg -= _l + 3;
++                }
++            }
+           else
+-            ob.printf("| ");
++            {
++              ob.outnstring(_tag, cxx::min<unsigned long>(_l, Max_tag));
++              if (_l < Max_tag)
++                ob.outnstring("             ", Max_tag-_l);
++              ob.printf(_in_line ? ": " : "| ");
++            }
+         }
+
+       long i;
+@@ -146,7 +166,7 @@ Moe::Log::op_dispatch(l4_utcb_t *utcb, l4_msgtag_t tag, L4::Vcon::Rights)
+
+       if (i < static_cast<long>(len_msg) && msg[i] == '\n')
+         {
+-          if (color())
++          if (color() && color() != Boot_log)
+             ob.printf("\033[0m\n");
+           else
+             ob.printf("\n");
+@@ -164,7 +184,7 @@ Moe::Log::op_dispatch(l4_utcb_t *utcb, l4_msgtag_t tag, L4::Vcon::Rights)
+       len_msg -= i;
+     }
+
+-  if (_in_line && color())
++  if (_in_line && color() && color() != Boot_log)
+     ob.printf("\033[0m");
+
+   // and finally done
+@@ -177,6 +197,9 @@ Moe::Log::color_value(cxx::String const &col)
+ {
+   int c = 0, bright = 0;
+
++  if (col == "boot")
++    return Boot_log;
++
+   if (col.empty())
+     return 0;
+
+diff --git a/moe/server/src/main.cc b/moe/server/src/main.cc
+index d29f1f645..18ace2712 100644
+--- a/moe/server/src/main.cc
++++ b/moe/server/src/main.cc
+@@ -552,10 +552,7 @@ static __attribute__((used, section(".preinit_array")))
+
+ int main(int /* argc */, char** /* argv */)
+ {
+-  Dbg::set_level(Dbg::Info | Dbg::Warn);
+-  //Dbg::set_level(Dbg::Info | Dbg::Warn | Dbg::Boot);
+-
+-  info.printf("Hello world\n");
++  Dbg::set_level(Dbg::Warn);
+
+   l4_msgtag_t res = L4Re::Env::env()->scheduler()
+     ->run_thread(L4::Cap<L4::Thread>(L4_BASE_THREAD_CAP), l4_sched_param(0xff));
+@@ -578,6 +575,11 @@ int main(int /* argc */, char** /* argv */)
+   try
+     {
+       map_kip();
++      if (l4_boot_verbose())
++        {
++          Dbg::set_level(Dbg::Info | Dbg::Warn);
++          info.printf("Hello world\n");
++        }
+       init_utcb();
+       Moe::Boot_fs::init_stage1();
+       find_memory();
+diff --git a/moe/server/src/vesa_fb.cc b/moe/server/src/vesa_fb.cc
+index b45702546..6a7a5e8ff 100644
+--- a/moe/server/src/vesa_fb.cc
++++ b/moe/server/src/vesa_fb.cc
+@@ -120,7 +120,8 @@ Vesa_fb::Vesa_fb(l4util_l4mod_info *mbi)
+   object_pool.cap_alloc()->alloc(this, "moe-vesa");
+   root_name_space()->register_obj("vesa", 0, this);
+
+-  L4::cout << "  VESAFB: " << obj_cap() << _fb_ds
++  if (l4_boot_verbose())
++    L4::cout << "  VESAFB: " << obj_cap() << _fb_ds
+     << " @" << (void*)(unsigned long)phys_base
+     << " (size=" << L4::hex << 64*1024*vbe->total_memory << ")\n" << L4::dec;
+
+diff --git a/ned/server/src/lua.cc b/ned/server/src/lua.cc
+index e71c91082..3300aaafe 100644
+--- a/ned/server/src/lua.cc
++++ b/ned/server/src/lua.cc
+@@ -7,6 +7,7 @@
+  */
+
+ #include <l4/sys/err.h>
++#include <l4/sys/kip.h>
+ #include <l4/re/error_helper>
+ #include <l4/ned/cmd_control>
+
+@@ -190,7 +191,7 @@ static Lib_server __libserver;
+
+ int lua(int argc, char const *const *argv)
+ {
+-  printf("Ned says: Hi World!\n");
++  if (l4_boot_verbose()) printf("Ned says: Hi World!\n");
+
+   lua_State *L;
+   L = luaL_newstate();
+@@ -251,7 +252,7 @@ int lua(int argc, char const *const *argv)
+       lua_setglobal(L, "arg");
+     }
+
+-  printf("Ned: loading file: '%s'\n", argv[optind]);
++  if (l4_boot_verbose()) printf("Ned: loading file: '%s'\n", argv[optind]);
+   int e = luaL_dofile(L, argv[optind]);
+   if (e)
+     {
+diff --git a/sigma0/server/src/init.cc b/sigma0/server/src/init.cc
+index 744a11295..b56e0923f 100644
+--- a/sigma0/server/src/init.cc
++++ b/sigma0/server/src/init.cc
+@@ -14,6 +14,7 @@
+
+ #include <l4/bid_config.h>
+ #include <l4/sys/ipc.h>
++#include <l4/sys/kip.h>
+ #include <l4/sys/scheduler>
+ #include <l4/cxx/iostream>
+
+@@ -63,8 +64,12 @@ init(l4_kernel_info_t *info)
+
+   l4_info = info;
+
+-  L4::cout << PROG_NAME": Hello!\n";
+-  L4::cout << "  KIP @ " << info << '\n';
++  bool verbose = !l4_kip_kernel_has_feature(info, "turingos:verbose=0");
++  if (verbose)
++    {
++      L4::cout << PROG_NAME": Hello!\n";
++      L4::cout << "  KIP @ " << info << '\n';
++    }
+
+   l4_debugger_set_object_name(L4_BASE_TASK_CAP,    "sigma0");
+   l4_debugger_set_object_name(L4_BASE_FACTORY_CAP, "root factory");
+@@ -76,7 +81,8 @@ init(l4_kernel_info_t *info)
+   init_memory(info);
+   init_io_ports();
+
+-  L4::cout << "  allocated " << Page_alloc_base::total()/1024
++  if (verbose)
++    L4::cout << "  allocated " << Page_alloc_base::total()/1024
+            << " KiB for maintenance structures\n";
+
+   auto sched = L4::Cap<L4::Scheduler>(L4_BASE_SCHEDULER_CAP);
+@@ -85,7 +91,7 @@ init(l4_kernel_info_t *info)
+   if (l4_error(res) < 0)
+     L4::cout << PROG_NAME": could not set scheduling priority\n";
+
+-  if (debug_memory_maps)
++  if (verbose && debug_memory_maps)
+     dump_all();
+
+   /* now start the memory manager */

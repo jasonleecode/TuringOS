@@ -207,7 +207,8 @@ Ext4_file_svr::op_release(Ext4_file_ops::Rights)
   if (_registry)
     _registry->unregister_obj(this);
 
-  printf("[ext4svr] op_release: freed handle for '%s'\n", _path);
+  if (l4_boot_verbose())
+    printf("[ext4svr] op_release: freed handle for '%s'\n", _path);
   delete this;
   return L4_EOK;
 }

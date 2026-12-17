@@ -1,9 +1,7 @@
 #!/bin/bash
 # QEMU 启动脚本 - ARM Virt Platform
 
-echo "=========================================="
-echo "  TuringOS QEMU 测试 - Virt Platform"
-echo "=========================================="
+BOOT_ARGS=()
 
 PROJ_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
@@ -22,6 +20,10 @@ UART_MODE=""     # virtio-serial 串口（--uart 启用）
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --verbose-boot)
+            BOOT_ARGS=(-fw_cfg name=opt/org.turingos/verbose-boot,string=1)
+            shift
+            ;;
         --no-net)
             NET_MODE=""
             shift
@@ -107,6 +109,7 @@ while [[ $# -gt 0 ]]; do
                           uart-test         virtio-serial Vcon 服务器 + 客户端 (需 --uart)
                           cyclictest        调度延迟基准测试
   --no-net              禁用网络"
+            echo "  --verbose-boot        显示引导、内核、驱动及服务的详细诊断"
             echo "  --net-shell           启用网络 (默认已启用)"
             echo "  --host-port PORT      主机转发端口 (默认 5555)"
             echo "  --gpu                 启用 GPU 调试 (ramfb + GTK 窗口，默认)"
@@ -168,10 +171,8 @@ if [[ ! -s $IMAGE ]]; then
     echo "请先运行 ENTRY=$CFG_NAME ./build.sh --board virt all" >&2
     exit 1
 fi
-echo "找到镜像: $IMAGE"
 
 # The virt board profile builds ARMv7 Cortex-A15 images.
-MACHINE_TYPE="arm"
 QEMU_ARCH="qemu-system-arm"
 CPU="-cpu cortex-a15"
 MEM="-m 48M"
@@ -184,17 +185,6 @@ MACHINE="-M virt"
 NET_ARGS=""
 if [ "$NET_MODE" = "shell" ]; then
     NET_ARGS="-netdev user,id=net0,hostfwd=tcp::${HOST_PORT}-:5000,hostfwd=udp::5556-:5001 -device virtio-net-device,netdev=net0,bus=virtio-mmio-bus.0"
-    echo ""
-    echo "网络模式: 用户 NAT (slirp)"
-    echo "  客户机 IP : 10.0.2.15   DNS: 10.0.2.3"
-    echo "  TCP 转发  : localhost:${HOST_PORT} → 客户机:5000 (TCP echo)"
-    echo "  UDP 转发  : localhost:5556 → 客户机:5001 (UDP echo)"
-    echo ""
-    echo "启动后在 shell 中输入 'net' 启动 TCP echo server"
-    echo "测试命令 (在另一终端):"
-    echo "  python3 tools/run/tcp_client.py --port ${HOST_PORT}"
-    echo "  echo 'hello' | nc -u localhost 5556   # UDP echo (需先输入 'udp')"
-    echo "  ping 10.0.2.2                         # 在 shell 内 ping QEMU 网关"
 fi
 
 # ---- GPU / 显示参数 ----
@@ -215,32 +205,16 @@ if [ -n "$GPU_MODE" ]; then
         vnc)
             VNC_IDX=$(( VNC_PORT - 5900 ))
             DISPLAY_ARGS="-display vnc=127.0.0.1:${VNC_IDX}"
-            echo ""
-            echo "GPU 模式: ramfb + VNC"
-            echo "  分辨率 : ${FB_RES}"
-            echo "  VNC 端口: ${VNC_PORT} (显示 :${VNC_IDX})"
-            echo "  连接命令: vncviewer localhost:${VNC_PORT}"
-            echo "           或 vncviewer localhost::${VNC_PORT}"
+            echo "VNC  127.0.0.1:${VNC_PORT}"
             ;;
         none) DISPLAY_ARGS="-display none" ;;
-        gtk)
-            DISPLAY_ARGS="-display gtk"
-            echo ""
-            echo "GPU 模式: ramfb + GTK 窗口"
-            echo "  分辨率: ${FB_RES}"
-            ;;
         *)
             DISPLAY_ARGS="-display gtk"
-            echo ""
-            echo "GPU 模式: ramfb + GTK 窗口 (默认)"
             ;;
     esac
 
     # GPU 模式下 serial 单独走 stdio（不用 mon:stdio 以免干扰显示）
     SERIAL_ARGS="-serial stdio -monitor none"
-
-    echo "  启动配置: $CFG_NAME"
-    echo "  输入设备: virtio-keyboard (bus.3) + virtio-tablet (bus.4)"
 fi
 
 # ---- 磁盘参数 ----
@@ -273,9 +247,6 @@ if [[ -n $DISK_IMAGE || -n $DISK_SIZE ]]; then
     # 添加 VirtIO 块设备 (virtio-mmio transport, not PCIe)
     DISK_ARGS=(-drive "if=none,id=vdisk,file=${DISK_IMAGE//,/,,},format=raw"
                -device virtio-blk-device,drive=vdisk,bus=virtio-mmio-bus.1)
-    echo ""
-    echo "磁盘设备: VirtIO Block (bus=virtio-mmio-bus.1 → 0xa000200)"
-    echo "  磁盘路径: $DISK_IMAGE"
 else
     echo ""
     echo "警告: ext4 文件系统需要虚拟磁盘，请添加 --disk 100M 或使用默认启动"
@@ -293,18 +264,13 @@ if [ -n "$UART_MODE" ]; then
     echo "  使用配置: --cfg uart-test"
 fi
 
-echo ""
-echo "使用架构: $MACHINE_TYPE"
-echo "镜像路径: $IMAGE"
-echo ""
-echo "启动 L4Re 系统..."
-if [ -n "$GPU_MODE" ]; then
-    echo "按 Ctrl-C 退出 QEMU"
-else
-    echo "按 Ctrl-A X 退出 QEMU"
+printf 'QEMU  %s  |  %s CPU  |  %s  |  %s %s  |  Ctrl+C 退出\n' \
+    "$CFG_NAME" "$SMP_CPUS" "${MEM#-m }" "$GPU_DISPLAY" "$FB_RES"
+if (( ${#BOOT_ARGS[@]} )); then
+    echo "镜像  $IMAGE"
+    [[ -z $DISK_IMAGE ]] || echo "磁盘  $DISK_IMAGE"
+    [[ -z $NET_MODE ]] || echo "网络  TCP $HOST_PORT → 5000, UDP 5556 → 5001"
 fi
-echo "CPU 核心数: $SMP_CPUS"
-echo "------------------------------------------"
 
 # shellcheck disable=SC2086
 $QEMU_ARCH \
@@ -313,6 +279,7 @@ $QEMU_ARCH \
     $MEM \
     -smp "$SMP_CPUS" \
     -kernel "$IMAGE" \
+    "${BOOT_ARGS[@]}" \
     $DISPLAY_ARGS \
     $SERIAL_ARGS \
     $GPU_ARGS \

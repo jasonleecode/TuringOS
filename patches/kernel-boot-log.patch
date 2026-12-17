@@ -1,0 +1,284 @@
+diff --git a/src/kern/arm/32/fpu-arm.cpp b/src/kern/arm/32/fpu-arm.cpp
+index 028d8cbef..fa2ee6aac 100644
+--- a/src/kern/arm/32/fpu-arm.cpp
++++ b/src/kern/arm/32/fpu-arm.cpp
+@@ -111,6 +111,7 @@ Fpu::copro_enable()
+ IMPLEMENTATION [arm && fpu]:
+
+ #include <cassert>
++#include "banner.h"
+ #include <cstdio>
+ #include <cstring>
+
+@@ -241,7 +242,7 @@ Fpu::init(Cpu_number cpu, bool resume)
+ {
+   if constexpr (Config::Jdb)
+     {
+-      if (!resume && cpu == Cpu_number::boot_cpu())
++      if (!resume && cpu == Cpu_number::boot_cpu() && Banner::verbose())
+         printf("FPU: Initialize\n");
+     }
+
+@@ -416,6 +417,7 @@ PRIVATE static
+ void
+ Fpu::show(Cpu_number cpu)
+ {
++  if (!Banner::verbose()) return;
+   const Fpsid s = fpu.cpu(cpu)._fpsid;
+   printf("FPU%d: Subarch: %x, Part: %x, Rev: %x, Var: %x, Impl: %x\n",
+          cxx::int_value<Cpu_number>(cpu), s.sub_arch().get(),
+diff --git a/src/kern/arm/bsp/virt/pic-arm-virt.cpp b/src/kern/arm/bsp/virt/pic-arm-virt.cpp
+index 67991e40f..24e22aa7b 100644
+--- a/src/kern/arm/bsp/virt/pic-arm-virt.cpp
++++ b/src/kern/arm/bsp/virt/pic-arm-virt.cpp
+@@ -19,7 +19,7 @@ void Pic::init()
+   if (   (dist.read<Unsigned32>(0xfe8) & 0x0f0) == 0x20
+       || (dist.read<Unsigned32>(0x8) & 0xfff00fffU) == 0x4b00043b)
+     {
+-      printf("GICv2\n");
++      printf("GICv2: ");
+       typedef Irq_mgr_single_chip<Gic_v2> Mgr;
+       Mgr *m = new Boot_object<Mgr>(Kmem_mmio::map(Mem_layout::Gic_cpu_phys_base,
+                                                    Gic_cpu_v2::Size),
+@@ -33,7 +33,7 @@ void Pic::init()
+       Unsigned32 pidr2_archrev = dist.read<Unsigned32>(0xffe8) & 0x0f0;
+       if (pidr2_archrev == 0x30 || pidr2_archrev == 0x40)
+         {
+-          printf(pidr2_archrev == 0x40 ? "GICv4\n" : "GICv3\n");
++          printf(pidr2_archrev == 0x40 ? "GICv4: " : "GICv3: ");
+           auto redist = Kmem_mmio::map(Mem_layout::Gic_redist_phys_base,
+                                        Mem_layout::Gic_redist_size);
+           auto gic_v3 = new Boot_object<Gic_v3>(dist.get_mmio_base(), redist);
+diff --git a/src/kern/arm/cpu-arm.cpp b/src/kern/arm/cpu-arm.cpp
+index 0a39b5d5a..bba37f258 100644
+--- a/src/kern/arm/cpu-arm.cpp
++++ b/src/kern/arm/cpu-arm.cpp
+@@ -562,6 +562,7 @@ Cpu::early_init_platform()
+ //---------------------------------------------------------------------------
+ IMPLEMENTATION [arm]:
+
++#include "banner.h"
+ #include <cstdio>
+ #include <cstring>
+ #include <panic.h>
+@@ -964,6 +965,11 @@ IMPLEMENT_OVERRIDE
+ void
+ Cpu::print_infos() const
+ {
++  if (!Banner::verbose())
++    {
++      printf("smp: CPU%u online\n", cxx::int_value<Cpu_number>(current_cpu()));
++      return;
++    }
+   // Put in some effort to reduce logging with many CPUs.
+   int n = cxx::int_value<Cpu_number>(current_cpu());
+   Cpu_number cpu_with_same_ids;
+diff --git a/src/kern/arm/gic.cpp b/src/kern/arm/gic.cpp
+index 819b2221f..aca32ea11 100644
+--- a/src/kern/arm/gic.cpp
++++ b/src/kern/arm/gic.cpp
+@@ -49,7 +49,10 @@ public:
+   : Gic(dist_base), _cpu(cxx::forward<CPU_ARGS>(args)...)
+   {
+     unsigned num = init(dist_init, nr_pins_override);
+-    printf("GIC: Number of IRQs available at this GIC: %d\n", num);
++    if constexpr (TAG_ENABLED(pf_arm_virt))
++      printf("interrupt controller with %u IRQs\n", num);
++    else
++      printf("GIC: %u IRQs\n", num);
+     Irq_chip_gen::init(num);
+   }
+
+diff --git a/src/kern/arm/psci-arm.cpp b/src/kern/arm/psci-arm.cpp
+index 68e7ea595..8822da0d8 100644
+--- a/src/kern/arm/psci-arm.cpp
++++ b/src/kern/arm/psci-arm.cpp
+@@ -123,6 +123,7 @@ IMPLEMENTATION [arm && arm_psci]:
+ #include "smc_call.h"
+ #include "panic.h"
+
++#include "banner.h"
+ #include <cstdio>
+
+ PRIVATE static
+@@ -184,9 +185,9 @@ Psci::init(Cpu_number cpu)
+   if (!init_psci_method())
+     return;
+
+-  printf("Detecting PSCI ...\n");
++  if (Banner::verbose()) printf("Detecting PSCI ...\n");
+   Result r = psci_call(Psci_version);
+-  printf("Detected PSCI v%ld.%ld\n", r.res[0] >> 16, r.res[0] & 0xffff);
++  printf("psci: v%ld.%ld\n", r.res[0] >> 16, r.res[0] & 0xffff);
+
+   bool is_v1 = (r.res[0] >> 16) >= 1;
+
+@@ -206,7 +207,7 @@ Psci::init(Cpu_number cpu)
+   if (r.res[0] == 0 || r.res[0] == 1)
+     printf("PSCI: TOS: single core, %smigration capable.\n",
+            r.res[0] ? "not " : "");
+-  else
++  else if (Banner::verbose())
+     printf("PSCI: TOS: Not present or not required.\n");
+ }
+
+diff --git a/src/kern/arm/startup-arm.cpp b/src/kern/arm/startup-arm.cpp
+index eee6c6521..05b14b857 100644
+--- a/src/kern/arm/startup-arm.cpp
++++ b/src/kern/arm/startup-arm.cpp
+@@ -44,7 +44,7 @@ void
+ Startup::stage2()
+ {
+   Cpu_number const boot_cpu = Cpu_number::boot_cpu();
+-  puts("Hello from Startup::stage2");
++  if (Banner::verbose()) puts("Hello from Startup::stage2");
+   Mem_space::init_page_sizes();
+
+   Kip_init::init();
+diff --git a/src/kern/arm/timer-arm-generic.cpp b/src/kern/arm/timer-arm-generic.cpp
+index 81d2a2b57..9d254494a 100644
+--- a/src/kern/arm/timer-arm-generic.cpp
++++ b/src/kern/arm/timer-arm-generic.cpp
+@@ -27,6 +27,7 @@ private:
+ // --------------------------------------------------------------
+ IMPLEMENTATION [arm && arm_generic_timer]:
+
++#include "banner.h"
+ #include <cstdio>
+ #include "config.h"
+ #include "cpu.h"
+@@ -68,9 +69,12 @@ Timer::init(Cpu_number cpu)
+     {
+       _freq0 = frequency();
+       _interval = interval(Config::Scheduler_granularity);
+-      printf("ARM generic timer: %u Hz (%u.%u MHz) interval=%u cnt=%llu\n",
+-             _freq0.unwrap(), _freq0 / 1000000, (_freq0 % 1000000) / 100000,
+-             _interval.unwrap(), Gtimer::counter());
++      if (Banner::verbose())
++        printf("ARM generic timer: %u Hz (%u.%u MHz) interval=%u cnt=%llu\n",
++               _freq0.unwrap(), _freq0 / 1000000, (_freq0 % 1000000) / 100000,
++               _interval.unwrap(), Gtimer::counter());
++      else
++        printf("arch_timer: ARM generic timer at %u Hz\n", _freq0.unwrap());
+       assert(_freq0);
+
+       _scaler_shift_ts_to_ns->init(_freq0, 1'000'000'000);
+diff --git a/src/kern/banner.cpp b/src/kern/banner.cpp
+index 8841f43d2..ca7bbf2d4 100644
+--- a/src/kern/banner.cpp
++++ b/src/kern/banner.cpp
+@@ -4,6 +4,14 @@ INTERFACE:
+
+ class Banner
+ {
++public:
++  // The bootstrap selects the mode in the KIP before entering the kernel.
++  // The KIP pointer itself is not available at early console initialization.
++  static bool verbose()
++  {
++    extern char const turingos_boot_verbose;
++    return turingos_boot_verbose == '1';
++  }
+ };
+
+ IMPLEMENTATION:
+@@ -11,13 +19,22 @@ IMPLEMENTATION:
+ #include <cstdio>
+ #include "config.h"
+
++asm(".section .initkip.features, \"a\", %progbits\n"
++    ".ascii \"turingos:verbose=\"\n"
++    ".global turingos_boot_verbose\n"
++    "turingos_boot_verbose: .string \"1\"\n"
++    ".previous\n");
++
+ PUBLIC static FIASCO_INIT
+ void
+ Banner::init()
+ {
+   // Kip::k() has not necessarily been initialized yet!
+   extern char _initkip_start[];
+-  printf("\n%s\n", _initkip_start);
++  if (verbose())
++    printf("\n%s\n", _initkip_start);
++  else
++    puts("kernel: L4Re microkernel");
+
+   if constexpr (Config::kernel_warn_config_string()
+                 && *Config::kernel_warn_config_string())
+diff --git a/src/kern/kernel_thread.cpp b/src/kern/kernel_thread.cpp
+index 0ca364c0a..edd76483e 100644
+--- a/src/kern/kernel_thread.cpp
++++ b/src/kern/kernel_thread.cpp
+@@ -36,6 +36,7 @@ private:
+ IMPLEMENTATION:
+
+ #include <cstdlib>
++#include "banner.h"
+ #include <cstdio>
+
+ #include "config.h"
+@@ -125,13 +126,13 @@ Kernel_thread::bootstrap()
+   // Needs to be done before the timer is enabled. Otherwise after returning
+   // from printf() there could be a burst of timer interrupts distorting the
+   // timer loop calibration. The measurement intervals would be far too short.
+-  printf("Calibrating timer loop...\n");
++  if (Banner::verbose()) printf("Calibrating timer loop...\n");
+   Timer_tick::enable(current_cpu());
+   Proc::sti();
+   Watchdog::enable();
+   // Init delay loop, needs working timer interrupt
+   Delay::init();
+-  printf("Timer calibration done.\n");
++  if (Banner::verbose()) printf("Timer calibration done.\n");
+
+   run();
+ }
+diff --git a/src/kern/kernel_uart.cpp b/src/kern/kernel_uart.cpp
+index d92cf3d82..51d67deec 100644
+--- a/src/kern/kernel_uart.cpp
++++ b/src/kern/kernel_uart.cpp
+@@ -235,7 +235,7 @@ Kernel_uart::setup_serial_input()
+
+     case Config::Serial_input_irq:
+       Kernel_uart::enable_rcv_irq();
+-      printf("SERIAL ESC: allocated IRQ %d for serial UART\n", irq);
++      printf("serial: UART on IRQ %d\n", irq);
+       break;
+     }
+ }
+diff --git a/src/kern/kmem_alloc.cpp b/src/kern/kmem_alloc.cpp
+index f3305abdb..41ad3b23d 100644
+--- a/src/kern/kmem_alloc.cpp
++++ b/src/kern/kmem_alloc.cpp
+@@ -489,7 +489,7 @@ Kmem_alloc::determine_kmem_alloc_size(unsigned long available_size,
+
+   alloc_size = (alloc_size + alignment - 1) & ~(alignment - 1);
+
+-  printf("Reserved %lu %ciB as kernel memory.\n",
++  printf("Memory: %lu %ciB reserved for kernel\n",
+          alloc_size >> 20 ?: alloc_size >> 10, alloc_size >> 20 ? 'M' : 'K');
+   return alloc_size;
+ }
+diff --git a/src/kern/map_util-mem.cpp b/src/kern/map_util-mem.cpp
+index d56ccd754..644da2521 100644
+--- a/src/kern/map_util-mem.cpp
++++ b/src/kern/map_util-mem.cpp
+@@ -8,6 +8,7 @@ extern Global_data<Static_object<Mapdb>> mapdb_mem;
+
+ IMPLEMENTATION:
+
++#include "banner.h"
+ #include "config.h"
+ #include "cpu.h"
+ #include "mapdb.h"
+@@ -169,7 +170,8 @@ init_mapdb_mem(Space *sigma0)
+       if (c <= *ps)
+         c = *ps++;
+
+-      printf("MDB: use page size: %u\n", cxx::int_value<Page_order>(c));
++      if (Banner::verbose())
++        printf("MDB: use page size: %u\n", cxx::int_value<Page_order>(c));
+       assert (idx < Max_num_page_sizes);
+       page_sizes[idx++] = cxx::int_value<Page_order>(c) - Config::PAGE_SHIFT;
+     } while (c != Page_order(Config::PAGE_SHIFT));

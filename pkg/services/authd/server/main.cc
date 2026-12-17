@@ -173,7 +173,7 @@ void load_credentials()
       printf("[authd] %s has no usable entries\n", shadow_path);
       return;
     }
-  printf("[authd] loaded %d credential(s) from %s\n", n, shadow_path);
+  printf("loaded %d credential(s) from %s\n", n, shadow_path);
 }
 
 // ---- server ---------------------------------------------------------------
@@ -213,7 +213,8 @@ static L4Re::Util::Registry_server<L4Re::Util::Br_manager_hooks> server;
 
 int main(int argc, char **argv)
 {
-  printf("[authd] starting\n");
+  if (l4_boot_verbose())
+    printf("[authd] starting\n");
 
   if (argc == 2 && strcmp(argv[1], "--diskless-development") == 0
       && !L4Re::Env::env()->get_cap<void>("ext4").is_valid())
@@ -230,7 +231,8 @@ int main(int argc, char **argv)
       printf("[authd] ERROR: cannot bind 'svr' gate — exiting\n");
       return 1;
     }
-  printf("[authd] service ready (Auth_svr on 'svr')\n");
+  if (l4_boot_verbose())
+    printf("[authd] service ready (Auth_svr on 'svr')\n");
 
   server.loop();
   return 0;

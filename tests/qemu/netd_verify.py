@@ -49,6 +49,7 @@ net = ("-netdev user,id=net0,hostfwd=tcp::5555-:5000 "
 disk = (f"-drive if=none,id=vdisk,file={DISK},format=raw "
         "-device virtio-blk-device,drive=vdisk,bus=virtio-mmio-bus.1")
 cmd = (f"qemu-system-arm -M virt -cpu cortex-a15 -m 48M -smp 2 "
+       "-fw_cfg name=opt/org.turingos/verbose-boot,string=1 "
        f"-kernel {IMAGE} -display none -serial stdio -monitor none "
        f"{net} {disk}")
 
@@ -59,10 +60,10 @@ child.logfile = sys.stdout
 rc = 1
 try:
     # netd should announce it grabbed the NIC via vbus + brought the stack up.
-    child.expect(r"\[netd\] starting", timeout=90)
-    child.expect(r"\[netd\] virtio-net at vbus MMIO", timeout=30)
-    child.expect(r"\[netd\] stack ready", timeout=30)
-    child.expect(r"\[netd\] service ready", timeout=10)
+    child.expect(r"netd: starting", timeout=90)
+    child.expect(r"netd: virtio-net at vbus MMIO", timeout=30)
+    child.expect(r"netd: stack ready", timeout=30)
+    child.expect(r"netd: service ready", timeout=10)
 
     # Login.
     child.expect(r"login:", timeout=60)

@@ -71,7 +71,7 @@ struct Pl031_rtc : Rtc
         _regs = new L4drivers::Mmio_register_block<32>(addr);
 
         time_t t = _regs[0];
-        printf("Found a pl031 device. Current time: %s", ctime(&t));
+        printf("PL031, system time %s", ctime(&t));
         break;
       }
     return true;

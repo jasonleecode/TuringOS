@@ -139,7 +139,8 @@ static L4Re::Util::Registry_server<L4Re::Util::Br_manager_hooks> server;
 
 int main()
 {
-  printf("[ds18b20-server] starting\n");
+  if (l4_boot_verbose())
+    printf("[ds18b20-server] starting\n");
 
   /* Only cap we hold for hardware: the vbus carrying the GPIO controller. */
   Ds18b20 *sensor = nullptr;
@@ -160,7 +161,7 @@ int main()
             printf("[ds18b20-server] no DS18B20 on GPIO pin %d — simulated mode\n",
                    DS18B20_GPIO_PIN);
         }
-      else
+      else if (l4_boot_verbose())
         printf("[ds18b20-server] no GPIO device on vbus — simulated mode\n");
     }
   else
@@ -179,7 +180,7 @@ int main()
 
   auto dev = L4Re::Env::env()->get_cap<L4Re::Namespace>("dev");
   if (dev.is_valid() && dev->register_obj("temp0", gate, L4Re::Namespace::Rw | L4Re::Namespace::Overwrite) >= 0)
-    printf("[ds18b20-server] registered as dev/temp0 (%s)\n",
+    printf("ds18b20 registered as dev/temp0 (%s)\n",
            sensor ? "real sensor" : "simulated");
   else
     printf("[ds18b20-server] WARN: 'dev' registry unavailable — not discoverable\n");

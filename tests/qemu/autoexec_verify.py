@@ -16,7 +16,7 @@ cmd = (f"qemu-system-arm -M virt -cpu cortex-a15 -m 48M -smp 2 -kernel {IMAGE} "
 child = pexpect.spawn(cmd, encoding="utf-8", timeout=120); child.logfile = sys.stdout
 rc = 0; fails = []
 try:
-    child.expect(r"\[netd\] stack ready", timeout=90)
+    child.expect(r"netd: stack ready", timeout=90)
     child.expect(r"login:", timeout=60); child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10); child.sendline("12345678")
     child.expect(r"turingos>", timeout=20)

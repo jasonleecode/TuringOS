@@ -272,7 +272,8 @@ Child_task *Spawnd::do_spawn(const char *path_str,
         return nullptr;
     }
 
-    printf("[spawnd] spawning: %s\n", path_str);
+    if (l4_boot_verbose())
+      printf("[spawnd] spawning: %s\n", path_str);
 
     /* 2. Load ELF without holding _mtx (many internal IPC calls). */
     l4_cap_idx_t task_idx, thread_idx, rm_idx, gate_idx;
@@ -299,8 +300,9 @@ Child_task *Spawnd::do_spawn(const char *path_str,
         slot->state = Child_task::RUNNING;
     pthread_mutex_unlock(&_mtx);
 
-    printf("[spawnd] spawned: %s (handle=%u task=%lx)\n",
-           path_str, h, (unsigned long)task_idx);
+    if (l4_boot_verbose())
+      printf("[spawnd] spawned: %s (handle=%u task=%lx)\n",
+             path_str, h, (unsigned long)task_idx);
     return slot;
 }
 

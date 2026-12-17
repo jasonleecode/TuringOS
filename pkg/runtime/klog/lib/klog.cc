@@ -1,28 +1,13 @@
 #include <l4/klog/klog.h>
 #include <l4/turingos/klog_ipc.h>
 #include <l4/re/env>
+#include <l4/sys/kip.h>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <cstdarg>
 #include <time.h>
 #include <pthread.h>
-
-/* ------------------------------------------------------------------ */
-/* ANSI 颜色码（仅控制台使用）                                         */
-/* ------------------------------------------------------------------ */
-#define COL_RED     "\033[31m"
-#define COL_YELLOW  "\033[33m"
-#define COL_DIM     "\033[2m"
-#define COL_RESET   "\033[0m"
-
-static const char *level_color(int lvl)
-{
-    if (lvl <= KLOG_ERR)  return COL_RED;
-    if (lvl == KLOG_WARN) return COL_YELLOW;
-    if (lvl >= KLOG_DEBUG) return COL_DIM;
-    return "";
-}
 
 /* ------------------------------------------------------------------ */
 /* Ring buffer                                                          */
@@ -74,16 +59,16 @@ static unsigned long long uptime_us(void)
     return 0;
 }
 
-/* 格式化成单行文本（控制台用，带颜色） */
+/* Plain serial output. Keep severity explicit for warnings and errors. */
 static void fmt_entry_console(char *buf, size_t n, const klog_entry *e)
 {
     unsigned long long sec = e->ts_us / 1000000ULL;
     unsigned long long us  = e->ts_us % 1000000ULL;
-    const char *col   = level_color(e->level);
-    const char *reset = (*col) ? COL_RESET : "";
-    snprintf(buf, n, "[%5llu.%06llu] %s%s%s %s: %s",
-             sec, us, col, level_str(e->level), reset,
-             fac_str(e->facility), e->msg);
+    const char *facility = fac_str(e->facility);
+    const char *level = e->level == KLOG_INFO ? "" : level_str(e->level);
+    snprintf(buf, n, "[%5llu.%06llu] %.*s: %.*s%s%s", sec, us,
+             (int)strcspn(facility, " "), facility, (int)strcspn(level, " "),
+             level, *level ? ": " : "", e->msg);
 }
 
 /* 格式化成单行文本（文件用，无颜色码） */
@@ -106,16 +91,17 @@ void klog_init(const char *log_path)
     g_count      = 0;
     g_global_seq = 0;
     g_file_seq   = 0;
+    g_console_level = l4_boot_verbose() ? KLOG_DEBUG : KLOG_INFO;
     if (log_path)
         snprintf(g_log_path, sizeof(g_log_path), "%s", log_path);
     g_syslogd = L4Re::Env::env()->get_cap<Klog_svr>("syslogd");
     pthread_mutex_unlock(&g_lock);
 
     if (g_syslogd.is_valid())
-        klog_info(KLOG_KERN, "klog: ring buffer ready (%d slots) → syslogd",
+        klog_dbg(KLOG_KERN, "klog: ring buffer ready (%d slots) → syslogd",
                   KLOG_RING_SIZE);
     else
-        klog_info(KLOG_KERN, "klog: ring buffer ready (%d slots) → %s",
+        klog_dbg(KLOG_KERN, "klog: ring buffer ready (%d slots) → %s",
                   KLOG_RING_SIZE, g_log_path);
 }
 
@@ -227,7 +213,7 @@ void klog_dump(int min_level)
         const klog_entry *e = &snap[(start + i) % KLOG_RING_SIZE];
         if (e->level > min_level) continue;
         char line[320];
-        fmt_entry_console(line, sizeof(line), e);
+        fmt_entry_file(line, sizeof(line), e);
         printf("%s\n", line);
         shown++;
     }

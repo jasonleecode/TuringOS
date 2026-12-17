@@ -245,7 +245,7 @@ static err_t net_netif_init(struct netif *nif)
                        n_mmio_base + VTMMIO_CONFIG + i);
   nif->hwaddr_len = 6;
 
-  printf("[netd] MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+  printf("vn0: MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
          nif->hwaddr[0], nif->hwaddr[1], nif->hwaddr[2],
          nif->hwaddr[3], nif->hwaddr[4], nif->hwaddr[5]);
 
@@ -287,7 +287,8 @@ static void net_prefill_rx(l4_uint32_t qsz)
 
 static bool net_virtio_init_v1()
 {
-  printf("[netd] legacy protocol (v1)\n");
+  if (l4_boot_verbose())
+    printf("[netd] legacy protocol (v1)\n");
   nreg_w(VTMMIO_GUEST_PAGE_SIZE, L4_PAGESIZE);
   nreg_w(VTMMIO_STATUS, VTSTS_ACKNOWLEDGE | VTSTS_DRIVER);
   dma_barrier();
@@ -324,13 +325,15 @@ static bool net_virtio_init_v1()
 
   net_prefill_rx(qsz);   /* fills avail ring and sends QUEUE_NOTIFY(0) */
 
-  printf("[netd] device ready (v1 legacy)\n");
+  if (l4_boot_verbose())
+    printf("[netd] device ready (v1 legacy)\n");
   return true;
 }
 
 static bool net_virtio_init_v2()
 {
-  printf("[netd] modern protocol (v2)\n");
+  if (l4_boot_verbose())
+    printf("[netd] modern protocol (v2)\n");
   nreg_w(VTMMIO_STATUS, VTSTS_ACKNOWLEDGE | VTSTS_DRIVER);
 
   nreg_w(VTMMIO_DEV_FEAT_SEL, 0);
@@ -395,7 +398,8 @@ static bool net_virtio_init_v2()
          VTSTS_ACKNOWLEDGE | VTSTS_DRIVER | VTSTS_FEATURES_OK | VTSTS_DRIVER_OK);
   dma_barrier();
   net_prefill_rx(qsz);
-  printf("[netd] device ready (v2 modern)\n");
+  if (l4_boot_verbose())
+    printf("[netd] device ready (v2 modern)\n");
   return true;
 }
 
@@ -423,7 +427,8 @@ static bool net_virtio_init(l4_addr_t mmio_virt, l4_uint64_t phys_base,
     return false;
   }
 
-  printf("[netd] found virtio-net device (v%u)\n", version);
+  if (l4_boot_verbose())
+    printf("[netd] found virtio-net device (v%u)\n", version);
   nreg_w(VTMMIO_STATUS, 0);
   dma_barrier();
 
@@ -500,12 +505,14 @@ static bool net_map_mmio(l4_addr_t *virt_out)
       continue;
     }
 
-    printf("[netd] virtio-net at vbus MMIO 0x%lx\n", mmio_start);
+    if (l4_boot_verbose())
+      printf("[netd] virtio-net at vbus MMIO 0x%lx\n", mmio_start);
     *virt_out = dev_base;
     return true;
   }
 
-  printf("[netd] no virtio-net device on vbus\n");
+  if (l4_boot_verbose())
+    printf("[netd] no virtio-net device on vbus\n");
   return false;
 }
 
@@ -560,8 +567,9 @@ static bool net_alloc_dma(struct virtnet_dma **dma_out, l4_uint64_t *phys_out)
     return false;
   }
 
-  printf("[netd] DMA @ virt=%p phys=0x%llx\n",
-         (void *)vaddr, (unsigned long long)dma_addr);
+  if (l4_boot_verbose())
+    printf("[netd] DMA @ virt=%p phys=0x%llx\n",
+           (void *)vaddr, (unsigned long long)dma_addr);
 
   // Both capabilities must outlive every DMA request, including a stalled NIC.
   (void)ds.release();

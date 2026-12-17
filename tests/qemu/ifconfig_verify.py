@@ -22,7 +22,7 @@ child = pexpect.spawn(cmd, encoding="utf-8", timeout=120)
 child.logfile = sys.stdout
 rc = 1
 try:
-    child.expect(r"\[netd\] stack ready", timeout=90)
+    child.expect(r"netd: stack ready", timeout=90)
     child.expect(r"login:", timeout=60)
     child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10)

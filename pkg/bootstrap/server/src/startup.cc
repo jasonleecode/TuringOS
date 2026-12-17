@@ -105,6 +105,7 @@ static l4_addr_t _mod_addr = l4_addr_t{RAM_BASE} + MODADDR;
 static l4_addr_t _mod_addr;
 #endif
 
+bool boot_verbose = true;
 static const char *builtin_cmdline = CMDLINE;
 
 
@@ -206,7 +207,7 @@ l4_kernel_info_t *find_kip(Boot_modules::Module const &mod, l4_addr_t offset,
 
   auto *kip = reinterpret_cast<l4_kernel_info_t *>(hdr.start + offset);
   kip = search_kip(kip, hdr.size, node);
-  if (kip)
+  if (kip && boot_verbose)
     printf("  found node %u kernel info page (via ELF) at %p\n", node, kip);
 
   return kip;
@@ -266,7 +267,8 @@ L4_kernel_options::Options *find_kopts(Boot_modules::Module const &mod,
         {
           if (ko->node == node)
             {
-              printf("  found node %u kernel options (via ELF) at %p\n", node, ko);
+              if (boot_verbose)
+                printf("  found node %u kernel options (via ELF) at %p\n", node, ko);
               break;
             }
           ko++;
@@ -389,13 +391,14 @@ dump_ram_map(bool show_total = false)
   for (Region &r : ram)
     {
       l4util_human_readable_size(s, sizeof(s), r.size());
-      printf("  RAM: %016llx - %016llx: %s\n", r.begin(), r.end(), s);
+      if (boot_verbose || !show_total)
+        printf("  RAM: %016llx - %016llx: %s\n", r.begin(), r.end(), s);
       sum += r.size();
     }
   if (show_total)
     {
       l4util_human_readable_size(s, sizeof(s), sum);
-      printf("  Total RAM: %s\n", s);
+      printf("Memory: %s RAM\n", s);
     }
 }
 
@@ -544,7 +547,7 @@ add_elf_regions(Boot_modules::Module const &m, Region::Type type,
   si.needs_relocation = !m.attrs.find("reloc").empty();
   info.type = type;
 
-  printf("  Scanning %s\n", m.cmdline);
+  if (boot_verbose) printf("  Scanning %s\n", m.cmdline);
 
   r = exec_load_elf(l4_exec_gather_info, &si, m, &error_msg);
   if (r)
@@ -682,6 +685,9 @@ search_and_setup_utest_feature(char const *cmdline, l4_kernel_info_t *info)
 static unsigned long
 load_elf_module(Boot_modules::Module const &mod, char const *n, l4_addr_t offset)
 {
+  if (!boot_verbose)
+    return load_elf_module(mod, offset);
+
   printf("  Loading ");
   print_module_name(mod.cmdline, n);
   if (offset)
@@ -727,26 +733,29 @@ startup(char const *cmdline)
         puts("    ...going on.");
     }
 
-  puts("\nL4 Bootstrapper");
+  puts(boot_verbose ? "\nL4 Bootstrapper" : "\nTuringOS 1.0");
   // Fixed-size bootstrap field, outside the modules and their checksums.
   puts("TURINGOS_BUILD 0000000000000000000000000000000000000000000000000000000000000000");
-  puts("  Compiled with: "
+  if (boot_verbose)
+    {
+      puts("  Compiled with: "
 #if defined(__clang__)
-      "Clang"
+          "Clang"
 #elif defined(__GNUC__)
-      "GCC"
+          "GCC"
 #else
-      "Unknown"
+          "Unknown"
 #endif
-       " (" __VERSION__ ")");
+           " (" __VERSION__ ")");
 
-  auto cdate = Mod_attr_list::global().find("l4i:creation-date");
-  auto mdate = Mod_attr_list::global().find("l4i:modification-date");
-  auto mseq = Mod_attr_list::global().find("l4i:sequence");
-  printf("  Bootstrap build info:  %.*s\n", cdate.len(), cdate.start());
-  printf("  L4Image creation info: %.*s\n", mdate.len(), mdate.start());
-  if (!mseq.empty())
-    printf("  L4Image sequence info: #%.*s\n", mseq.len(), mseq.start());
+      auto cdate = Mod_attr_list::global().find("l4i:creation-date");
+      auto mdate = Mod_attr_list::global().find("l4i:modification-date");
+      auto mseq = Mod_attr_list::global().find("l4i:sequence");
+      printf("  Bootstrap build info:  %.*s\n", cdate.len(), cdate.start());
+      printf("  L4Image creation info: %.*s\n", mdate.len(), mdate.start());
+      if (!mseq.empty())
+        printf("  L4Image sequence info: #%.*s\n", mseq.len(), mseq.start());
+    }
 
 
   if (print_cpu_info)
@@ -917,11 +926,14 @@ startup(char const *cmdline)
   plat->finalize_regions();
   finalize_regions();
   regions.optimize();
-  regions.dump();
+  if (boot_verbose)
+    {
+      regions.dump();
 
-  printf("  Starting kernel ");
-  print_module_name(kernel_cmdline, "[KERNEL]");
-  printf(" at " l4_addr_fmt "\n", boot_info.kernel_start);
+      printf("  Starting kernel ");
+      print_module_name(kernel_cmdline, "[KERNEL]");
+      printf(" at " l4_addr_fmt "\n", boot_info.kernel_start);
+    }
 
 #if defined(ARCH_mips)
   {

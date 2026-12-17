@@ -10,8 +10,10 @@
 #include <l4/re/util/object_registry>
 #include <l4/re/util/br_manager>
 #include <l4/sys/kip.h>
+#include <l4/sys/semaphore>
 #include <l4/util/util.h>
 #include <l4/turingos/device_supervisor.h>
+#include <l4/turingos/service_probe.h>
 #include <l4/turingos/spawn_ipc.h>
 #include <l4/turingos/device_table.h>
 #include <l4/turingos/rt_policy.h>
@@ -46,9 +48,12 @@ void *monitor(void *)
 {
   auto registry = L4Re::Env::env()->get_cap<L4Re::Namespace>("dev");
   auto reset = L4Re::Env::env()->get_cap<void>("reset_temp");
+  auto ready = L4Re::Env::env()->get_cap<L4::Semaphore>("drivers_ready");
   auto probe = L4Re::Util::make_unique_cap<void>();
+  unsigned registration_checks = 0;
   for (;;) {
     auto now = l4_kip_clock(l4re_kip());
+    int responding = 0, pending = 0;
     for (int i = 0; i < g_device_count; ++i) {
       auto &d = drivers[i];
       const auto &device = g_device_table[i];
@@ -58,16 +63,16 @@ void *monitor(void *)
         long status = loader->wait(d.handle, WAIT_NOHANG);
         if (status == -L4_EAGAIN) {
           if (!registry.is_valid() || !probe.is_valid()) continue;
-          // A reply (including a protocol error) shows that dispatch is alive.
           bool healthy = false;
           if (registry->query(device.name,probe.get(),0) >= 0) {
             auto timeout = l4_timeout_from_us(50000);
-            auto tag = l4_ipc_call(probe.get().cap(),l4_utcb(),l4_msgtag(L4_PROTO_META,0,0,0),
-                                   l4_timeout(timeout,timeout));
-            healthy = !l4_msgtag_has_error(tag);
-          }
-          if (healthy) d.last_response = now;
-          else if (now - d.last_response > 5000000) {
+            healthy = service_responding(probe.get().cap(), l4_timeout(timeout, timeout));
+          } else
+            ++pending;
+          if (healthy) {
+            ++responding;
+            d.last_response = now;
+          } else if (now - d.last_response > 5000000) {
             printf("[devmgr] %s unresponsive, stopping driver\n",device.name);
             loader->kill(d.handle);
           }
@@ -90,7 +95,20 @@ void *monitor(void *)
       d.last_response = now;
       auto path = L4::Ipc::Array<char const>(strlen(device.driver) + 1, device.driver);
       d.handle = loader->spawn(path, path, SPAWN_BG);
-      printf("[devmgr] %s launch %ld (attempt %u/3)\n", device.name, d.handle, d.attempts);
+      if (d.handle <= 0 || l4_boot_verbose())
+        printf("[devmgr] %s launch %ld (attempt %u/3)\n", device.name, d.handle, d.attempts);
+      if (d.handle > 0) ++pending;
+    }
+    // Probe immediately after launch. Only retry missing registrations
+    // quickly, never a failed spawn or a timed-out IPC.
+    if (ready.is_valid()) {
+      if (responding == g_device_count) {
+        ready->up();
+        ready = L4::Cap<L4::Semaphore>();
+      } else if (responding + pending == g_device_count && registration_checks < 10) {
+        if (registration_checks++ > 0) l4_sleep(5);
+        continue;
+      }
     }
     l4_sleep(250);
   }

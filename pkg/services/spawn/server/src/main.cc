@@ -42,7 +42,8 @@ int main(int argc, char const *const *argv)
         auxp += 2;
     }
 
-    printf("[spawnd] starting\n");
+    if (l4_boot_verbose())
+      printf("[spawnd] starting\n");
 
     // The model passes our allocator to descendants. Reject accidental
     // startup with Moe's unconstrained root allocator before exposing the gate.
@@ -63,7 +64,8 @@ int main(int argc, char const *const *argv)
         return 1;
     }
 
-    printf("[spawnd] ready\n");
+    if (l4_boot_verbose())
+      printf("[spawnd] ready\n");
     server.loop();
     return 0;
 }

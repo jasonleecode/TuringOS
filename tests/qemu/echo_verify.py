@@ -49,7 +49,7 @@ child.logfile = sys.stdout
 rc = 0
 fails = []
 try:
-    child.expect(r"\[netd\] stack ready", timeout=90)
+    child.expect(r"netd: stack ready", timeout=90)
     child.expect(r"login:", timeout=60)
     child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10)

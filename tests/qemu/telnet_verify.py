@@ -17,6 +17,7 @@ net = ("-netdev user,id=net0,hostfwd=tcp:127.0.0.1:2323-:23 "
 disk = (f"-drive if=none,id=vdisk,file={DISK},format=raw,snapshot=on "
         "-device virtio-blk-device,drive=vdisk,bus=virtio-mmio-bus.1")
 cmd = (f"qemu-system-arm -M virt -cpu cortex-a15 -m 48M -smp 2 "
+       "-fw_cfg name=opt/org.turingos/verbose-boot,string=1 "
        f"-kernel {IMAGE} -display none -serial stdio -monitor none {net} {disk}")
 
 def strip_iac(data: bytes) -> bytes:
@@ -67,7 +68,7 @@ child.logfile = sys.stdout
 rc = 1
 try:
     # --- serial: log in and start telnetd ---
-    child.expect(r"\[netd\] stack ready", timeout=90)
+    child.expect(r"netd: stack ready", timeout=90)
     child.expect(r"login:", timeout=60)
     child.sendline("root"); child.expect(r"[Pp]assword:", timeout=10)
     child.sendline("12345678"); child.expect(r"turingos>", timeout=20)

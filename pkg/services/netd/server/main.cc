@@ -147,7 +147,7 @@ static void net_configure_ip()
   netif_set_addr(&n_netif, &ip, &nm, &gw);
   UNLOCK_TCPIP_CORE();
 
-  {
+  if (l4_boot_verbose()) {
     char ip_s[16], nm_s[16], gw_s[16];
     snprintf(ip_s, sizeof(ip_s), "%s", ip4addr_ntoa(&ip));
     snprintf(nm_s, sizeof(nm_s), "%s", ip4addr_ntoa(&nm));
@@ -158,7 +158,8 @@ static void net_configure_ip()
   ip_addr_t dns_addr;
   IP_ADDR4(&dns_addr, 10, 0, 2, 3);
   dns_setserver(0, &dns_addr);
-  printf("[netd] DNS server set to 10.0.2.3\n");
+  if (l4_boot_verbose())
+    printf("[netd] DNS server set to 10.0.2.3\n");
 }
 
 /* ------------------------------------------------------------------ */
@@ -170,7 +171,7 @@ static bool net_stack_init()
   net_configure_ip();
 
   g_net_stack_ready = true;
-  printf("[netd] stack ready, IP %s\n",
+  printf("stack ready, IP %s\n",
          ip4addr_ntoa(netif_ip4_addr(&n_netif)));
   return true;
 }
@@ -824,7 +825,8 @@ static L4Re::Util::Registry_server<Hooks> server;
 
 int main()
 {
-  printf("[netd] starting\n");
+  if (l4_boot_verbose())
+    printf("[netd] starting\n");
 
   /* Bring up the NIC + lwIP before publishing the service, so the first
    * client call already finds a usable stack.  (lwip's l4libinit constructor
@@ -842,7 +844,8 @@ int main()
     printf("[netd] ERROR: cannot bind 'svr' gate — exiting\n");
     return 1;
   }
-  printf("[netd] service ready (Net_svr on 'svr')\n");
+  if (l4_boot_verbose())
+    printf("[netd] service ready (Net_svr on 'svr')\n");
 
   server.loop();
   return 0;

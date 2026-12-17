@@ -17,6 +17,7 @@
 #include "init_kip.h"
 #include "region.h"
 #include "startup.h"
+#include "support.h"
 #include <l4/sys/kip>
 
 using L4::Kip::Mem_desc;
@@ -76,14 +77,24 @@ init_kip(l4_kernel_info_t *l4i, boot_info_t *bi, l4util_l4mod_info *mbi,
 
   l4i->user_ptr = reinterpret_cast<unsigned long>(mbi);
 
+  // Update only the reserved byte, leaving the KIP feature list intact.
+  if (!boot_verbose)
+    {
+      char const *s = l4_kip_version_string(l4i);
+      if (s)
+        l4_kip_for_each_feature(s)
+          if (!strcmp(s, "turingos:verbose=1"))
+            const_cast<char *>(s)[sizeof("turingos:verbose=") - 1] = '0';
+    }
+
   /* set up sigma0 info */
   l4i->sigma0_ip = bi->sigma0_start;
-  printf("  Sigma0 config    node: %d   ip:%016llx\n",
+  if (boot_verbose) printf("  Sigma0 config    node: %d   ip:%016llx\n",
          l4i->node, l4i->sigma0_ip);
 
   /* set up roottask info */
   l4i->root_ip = bi->roottask_start;
-  printf("  Roottask config  node: %d   ip:%016llx\n",
+  if (boot_verbose) printf("  Roottask config  node: %d   ip:%016llx\n",
          l4i->node, l4i->root_ip);
 
   /* Platform info */

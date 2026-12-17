@@ -80,7 +80,7 @@ bool setup_ramfb(l4util_l4mod_info *mbi)
 
   l4_uint32_t width, height;
   detect_ramfb_size(&width, &height);
-  printf("  ramfb: Resolution configured to %ux%u.\n", width, height);
+  if (boot_verbose) printf("  ramfb: Resolution configured to %ux%u.\n", width, height);
 
   // Must be super-page aligned.
   l4_uint32_t fb_size = l4_round_size(width * height * Ramfb_stride,

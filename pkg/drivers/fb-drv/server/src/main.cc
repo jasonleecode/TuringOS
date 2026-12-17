@@ -72,12 +72,13 @@ public:
     // Share the exact same dataspace with clients (zero-copy)
     _fb_ds       = _upstream.buffer();
 
-    printf("[fb-drv] Upstream framebuffer: %lux%lu, %u bpp, %lu bytes/line\n",
+    printf("framebuffer %lux%lu, %u bpp, %lu bytes/line\n",
            (unsigned long)gi.width, (unsigned long)gi.height,
            gi.pixel_info.bytes_per_pixel() * 8,
            (unsigned long)vi.bytes_per_line);
-    printf("[fb-drv] FB mapped at %p, ds cap %lu\n",
-           fb_addr, _fb_ds.cap());
+    if (l4_boot_verbose())
+      printf("[fb-drv] FB mapped at %p, ds cap %lu\n",
+             fb_addr, _fb_ds.cap());
 
     return 0;
   }
@@ -91,7 +92,8 @@ static L4Re::Util::Registry_server<L4Re::Util::Br_manager_hooks> server;
 
 int main()
 {
-  printf("[fb-drv] Starting\n");
+  if (l4_boot_verbose())
+    printf("[fb-drv] Starting\n");
 
   static Fb_svr fb_svr;
 
@@ -102,7 +104,8 @@ int main()
   L4Re::chkcap(server.registry()->register_obj(&fb_svr, "fb"),
                "[fb-drv] register_obj failed — 'fb' cap missing in environment");
 
-  printf("[fb-drv] Ready, serving Goos IPC on 'fb'\n");
+  if (l4_boot_verbose())
+    printf("[fb-drv] Ready, serving Goos IPC on 'fb'\n");
 
   server.loop();
   return 0;

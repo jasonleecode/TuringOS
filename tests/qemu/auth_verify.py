@@ -24,6 +24,7 @@ net = ("-netdev user,id=net0 "
 disk = (f"-drive if=none,id=vdisk,file={DISK},format=raw "
         "-device virtio-blk-device,drive=vdisk,bus=virtio-mmio-bus.1")
 cmd = (f"qemu-system-arm -M virt -cpu cortex-a15 -m 48M -smp 2 "
+       "-fw_cfg name=opt/org.turingos/verbose-boot,string=1 "
        f"-kernel {IMAGE} -display none -serial stdio -monitor none "
        f"{net} {disk}")
 
@@ -34,13 +35,13 @@ child.logfile = sys.stdout
 rc = 1
 try:
     # authd must load the on-disk credential (not a built-in fallback).
-    child.expect(r"\[authd\] starting", timeout=90)
-    idx = child.expect([r"\[authd\] loaded \d+ credential\(s\) from /ext4/etc/shadow",
-                        r"\[authd\] using built-in fallback credentials"], timeout=30)
+    child.expect(r"authd: starting", timeout=90)
+    idx = child.expect([r"authd: loaded \d+ credential\(s\) from /ext4/etc/shadow",
+                        r"authd: using built-in fallback credentials"], timeout=30)
     if idx == 1:
         print("\n\n=== RESULT: FAIL — authd fell back, did not read /etc/shadow ===")
         raise SystemExit
-    child.expect(r"\[authd\] service ready", timeout=10)
+    child.expect(r"authd: service ready", timeout=10)
 
     # Login prompt.
     child.expect(r"login:", timeout=60)
@@ -49,7 +50,7 @@ try:
     child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10)
     child.sendline("wrongpass")
-    child.expect(r"\[authd\] auth FAIL for 'root' \(bad password\)", timeout=15)
+    child.expect(r"authd: auth FAIL for 'root' \(bad password\)", timeout=15)
     child.expect(r"Login incorrect", timeout=10)
     print("\n[check] wrong password correctly denied")
 
@@ -58,7 +59,7 @@ try:
     child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10)
     child.sendline("12345678")
-    child.expect(r"\[authd\] auth OK for 'root'", timeout=15)
+    child.expect(r"authd: auth OK for 'root'", timeout=15)
     child.expect(r"Welcome, root!", timeout=10)
     child.expect(r"turingos>", timeout=10)
     print("\n\n=== RESULT: PASS — authd denied wrong pass, accepted correct (via IPC) ===")

@@ -422,7 +422,8 @@ run(int argc, char * const *argv)
 {
   int argfileidx = arg_init(argc, argv, &_my_cfg);
 
-  printf("Io service\n");
+  if (l4_boot_verbose())
+    printf("Io service\n");
   set_debug_level(Io_config::cfg->verbose());
 
   d_printf(DBG_INFO, "Verboseness level: %d\n", Io_config::cfg->verbose());
@@ -519,7 +520,7 @@ run(int argc, char * const *argv)
     d_printf(DBG_WARN, "warning: could not register control interface at"
                        " cap 'platform_ctl'\n");
 
-  fprintf(stderr, "Ready. Waiting for requests.\n");
+  fprintf(stderr, "device buses ready\n");
   server_loop();
 
   return 0;

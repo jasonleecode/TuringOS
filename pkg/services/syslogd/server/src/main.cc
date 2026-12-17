@@ -123,7 +123,8 @@ static Syslogd syslogd_obj;
 
 int main()
 {
-  printf("[syslogd] starting, log: %s\n", LOG_PATH);
+  if (l4_boot_verbose())
+    printf("[syslogd] starting, log: %s\n", LOG_PATH);
 
   auto svr_cap = server.registry()->register_obj(&syslogd_obj, "svr");
   if (!svr_cap.is_valid())
@@ -132,7 +133,7 @@ int main()
     return 1;
   }
 
-  printf("[syslogd] ready\n");
+  printf("logging to %s\n", LOG_PATH);
   server.loop();
 
   return 0;

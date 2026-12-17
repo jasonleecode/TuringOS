@@ -37,6 +37,8 @@ ENTRY=native-shell ./build.sh --board virt all
 
 仅用串口时，改用 `./run_qemu_virt.sh --cfg native-shell --headless`。远程显示、开发盘、网络参数和登录排障见 [QEMU 指南](docs/boards/qemu_setup.md)。启动应用、管道和后台任务见 [Shell 指南](docs/shell_guide.md)。
 
+默认启动日志显示硬件和服务初始化摘要。排查引导问题时，运行 `./run_qemu_virt.sh --verbose-boot` 查看[详细启动日志](docs/boards/qemu_setup.md#启动日志)，无需重新编译。
+
 <details>
 <summary>项目截图</summary>
 

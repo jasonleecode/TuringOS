@@ -55,6 +55,10 @@ class Platform_arm_virt : public Platform_dt_arm
     static L4::Uart_pl011 _uart(kuart.base_baud);
     _uart.startup(&r);
     set_stdio_uart(&_uart);
+
+    setup_fw_cfg();
+    boot_verbose = Fw_cfg::is_present()
+                   && Fw_cfg::select_file("opt/org.turingos/verbose-boot");
   }
 
   void setup_fw_cfg()
@@ -69,7 +73,6 @@ class Platform_arm_virt : public Platform_dt_arm
                                    Internal_module_list const &mods) override
   {
     l4util_l4mod_info *mbi = Platform_dt::construct_mbi(mod_addr, mods);
-    setup_fw_cfg();
     setup_ramfb(mbi);
     return mbi;
   }

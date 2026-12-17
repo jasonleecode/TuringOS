@@ -18,6 +18,24 @@ ENTRY=native-shell ./build.sh --board virt all
 3. 单击图形窗口左下角的「开始」，可切换壁纸、打开应用或退出桌面。桌面和 `lvgl-demo` 共用显示与输入设备，一次运行一个。
 4. 关闭 GTK 窗口可结束本次模拟。串口模式可在启动终端按 `Ctrl+C`。启动器使用 `-serial stdio -monitor none`。
 
+## 启动日志
+
+默认串口先显示构建标识、内存、GIC、时钟和 CPU 上线信息。系统时钟就绪后，服务日志的方括号内是从启动开始经过的秒数，保留六位小数。服务并发初始化，输出顺序可能随启动变化。
+
+```text
+[    0.614145] netd: stack ready, IP 10.0.2.15
+[    1.073474] ext4: mounted virtio-blk0 at /ext4
+[    1.100150] authd: loaded 1 credential(s) from /ext4/etc/shadow
+```
+
+看到 `login:` 即可输入用户名。启动时 Shell 最多等待 1 秒确认驱动和服务状态。若出现 `startup not confirmed`，可用同一镜像重新启动并查看模块地址、内存映射、VirtIO 队列和驱动加载细节。
+
+```sh
+./run_qemu_virt.sh --headless --verbose-boot
+```
+
+直接调用 QEMU 时，添加 `-fw_cfg name=opt/org.turingos/verbose-boot,string=1`。登录后，`dmesg` 可查看当前 Shell 的日志缓冲区，`dmesg -l 4` 只显示警告和更高等级的消息。引导器和内核早期输出需要从串口采集。
+
 ## 常用选项
 
 以下每行单独启动一个实例。多个实例同时运行时需要独立的磁盘和互不冲突的网络端口。

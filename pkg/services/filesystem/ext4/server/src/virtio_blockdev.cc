@@ -130,7 +130,7 @@ int virtio_blockdev_init(L4::Cap<L4virtio::Device> vio_cap)
     s_dev.setup_device(vio_cap, IO_SIZE, &s_iobuf, s_iodev_addr);
 
     l4_uint64_t sectors = s_dev.device_config().capacity;
-    printf("[ext4] VirtIO block: %llu sectors (%llu MiB)\n",
+    printf("virtio-blk0: %llu sectors (%llu MiB)\n",
            (unsigned long long)sectors,
            (unsigned long long)(sectors >> 11));
 

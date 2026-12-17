@@ -159,7 +159,7 @@ Boot_modules::_move_module(unsigned i, void *dest,
         }
       printf("\n");
     }
-  else
+  else if (boot_verbose)
     printf("  moving module %02d { %lx-%lx } -> { %lx-%lx } [%s]\n",
            i, src_addr, src_addr + size - 1,
            dest_addr, dest_addr + size - 1, size_str);
@@ -268,7 +268,10 @@ Boot_modules::move_modules(unsigned long modaddr)
     else
       ++i;
 
-  printf("  Moving up to %d modules behind %lx\n", count, modaddr);
+  if (boot_verbose)
+    printf("  Moving up to %d modules behind %lx\n", count, modaddr);
+  else
+    printf("bootstrap: loading %u modules\n", count);
   unsigned long req_size = calc_modules_size(this, L4_PAGESHIFT);
 
   // find a spot to insert the modules
@@ -863,7 +866,7 @@ Boot_modules_image_mode::move_module(unsigned index, void *dest)
   if (dest != mod->start())
     {
       static bool show_once = true;
-      if (show_once)
+      if (boot_verbose && show_once)
         {
           show_once = false;
           printf("  Using 'modaddr %#llx' in modules.list might prevent moving modules.\n",

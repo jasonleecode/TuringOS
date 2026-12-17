@@ -48,7 +48,8 @@ static bool has_valid_superblock(struct ext4_blockdev *bd)
 
 static int format_disk(struct ext4_blockdev *bd)
 {
-    printf("[ext4] No superblock found – formatting with ext4\n");
+    if (l4_boot_verbose())
+      printf("[ext4] No superblock found – formatting with ext4\n");
 
     struct ext4_fs        fs{};
     struct ext4_mkfs_info info;
@@ -59,7 +60,7 @@ static int format_disk(struct ext4_blockdev *bd)
     int r = ext4_mkfs(&fs, bd, &info, F_SET_EXT4);
     if (r != EOK)
         printf("[ext4] mkfs failed: %d\n", r);
-    else
+    else if (l4_boot_verbose())
         printf("[ext4] Format complete\n");
     return r;
 }
@@ -103,7 +104,8 @@ static int run_io_test()
         return -1;
     }
 
-    printf("[ext4] I/O test PASSED  (\"%.*s\")\n", (int)(rd - 1), buf);
+    if (l4_boot_verbose())
+      printf("[ext4] I/O test PASSED  (\"%.*s\")\n", (int)(rd - 1), buf);
     return 0;
 }
 
@@ -120,7 +122,8 @@ ext4_blockdev *ram_blockdev();
 
 int main(int argc, char const *const *argv)
 {
-    printf("[ext4] ext4fs server starting\n");
+    if (l4_boot_verbose())
+      printf("[ext4] ext4fs server starting\n");
 
     bool temporary = argc == 2 && !strcmp(argv[1], "--tmp");
     ext4_blockdev *bd = nullptr;
@@ -181,7 +184,6 @@ int main(int argc, char const *const *argv)
         printf("[ext4] mount failed: %d\n", r);
         return 1;
     }
-    printf("[ext4] Mounted %s at %s\n", DEV_NAME, MOUNT_POINT);
 
     // Run a quick write/read self-test (creates /hello.txt for clients to read).
     r = temporary ? 0 : run_io_test();
@@ -196,7 +198,7 @@ int main(int argc, char const *const *argv)
         printf("[ext4] WARNING: 'svr' cap not found – no namespace clients\n");
         // Fall through: still useful as a standalone mount.
     }
-    else
+    else if (l4_boot_verbose())
     {
         printf("[ext4] Namespace server ready on 'svr' cap\n");
     }
@@ -207,7 +209,12 @@ int main(int argc, char const *const *argv)
             return 1;
         if (!server.registry()->register_obj(&app_data, "data").is_valid()) return 1;
     }
-    printf("[ext4] Entering server loop (filesystem stays mounted)\n");
+    if (temporary)
+        puts("mounted RAM-backed volume at /tmp");
+    else
+        printf("mounted %s at /ext4\n", DEV_NAME);
+    if (l4_boot_verbose())
+      printf("[ext4] Entering server loop (filesystem stays mounted)\n");
     server.loop();
 
     // Not reached.

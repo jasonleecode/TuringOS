@@ -97,6 +97,7 @@ def boot(work, disk, kernel, cpu, second=False):
         "-netdev", f"user,id=n,guestfwd=tcp:10.0.2.100:9000-cmd:/bin/cat,guestfwd=tcp:10.0.2.100:9001-cmd:{slow}",
         "-device", "virtio-net-device,netdev=n,bus=virtio-mmio-bus.0",
         *display,
+        *(["-fw_cfg", "name=opt/org.turingos/verbose-boot,string=1"] if second else []),
     ], encoding="utf-8", codec_errors="replace", timeout=30)
 
     def command(line, *patterns):
@@ -110,18 +111,43 @@ def boot(work, disk, kernel, cpu, second=False):
         child.logfile_read = log
         try:
             child.expect_exact("TURINGOS_BUILD " + identity(kernel)["build_id"])
-            child.expect_exact("login:")
-            child.sendline("root")
+            child.expect_exact("login: ")
+            startup = child.before.replace("\r", "")
+            if "startup not confirmed" in startup or not startup.endswith("(ttyS0)\n\n"):
+                raise RuntimeError(f"login prompt preceded by unexpected output\n{startup[-600:]}")
+            # Same image, detailed diagnostics on the second boot only.
+            details = ("moving module ", "ROMFS: [", "Dump of all resource maps", "VQ[")
+            for token in details:
+                if (token in startup) != second:
+                    raise RuntimeError(f"unexpected boot verbosity for {token!r}")
+            for service in ("authd", "netd", "ext4", "drvd", "kern"):
+                if not re.search(rf"^\[ *\d+\.\d{{6}}\] {service}: ", startup, re.M):
+                    raise RuntimeError(f"missing timestamped startup log for {service}")
+            if not second and ("programs library not available" in startup or
+                               "op_release: freed handle" in startup or "DMA @" in startup):
+                raise RuntimeError("debug diagnostics on the default console")
+            # Sending a complete username immediately can hide late boot logs.
+            # Check both the idle prompt and a partially typed username.
+            if second:
+                child.send("ro")
+                child.expect_exact("ro")
+                if child.before:
+                    raise RuntimeError(f"output before username echo: {child.before!r}")
+            if child.expect([r"(?s).+", pexpect.TIMEOUT], timeout=0.5) == 0:
+                raise RuntimeError(f"output interrupted the login prompt: {child.after!r}")
+            child.sendline("ot" if second else "root")
             child.expect_exact("Password:")
             child.sendline("12345678")
             child.expect_exact("turingos>")
+            print("PASS uninterrupted serial login", flush=True)
             if control:
                 start = snapshot(child, cpu)
             if second:
                 command("run app run calc", r"run: task exited with code: 7")
                 command("app install calc v2 /ext4/nine.wasm", "installed calc v2")
                 digest = hashlib.sha256((work / "nine.wasm").read_bytes()).hexdigest()
-                command(f"echo damaged >/ext4/apps/calc.{digest}", r"op_release: freed handle")
+                command(f"echo damaged >/ext4/apps/calc.{digest}")
+                command(f"cat /ext4/apps/calc.{digest}", r"\| damaged")
                 command("run app run calc", r"run: task exited with code: 7")
                 command("cat /tmp/first", r"No such file")
                 if control:
@@ -166,12 +192,13 @@ def boot(work, disk, kernel, cpu, second=False):
                           f"host_register_ms={(registered-stopped)//1000000}", flush=True)
                     loaded = resumed
             command("help", r"ROM programs:", r"wasm-run")
+            command("dmesg", "DEBUG .*native_shell starting", "INFO .*shell ready")
             command("tmpfstest", r"tmpfstest: PASS")
-            command("echo 'pipe one'|cat|cat >/tmp/first", r"op_release: freed handle for '/first'")
+            command("echo 'pipe one'|cat|cat >/tmp/first")
             command("echo '|' | cat", r"\| \|")
-            command("echo two >>/tmp/first", r"op_release: freed handle for '/first'")
+            command("echo two >>/tmp/first")
             command("cat </tmp/first|cat", r"\| pipe one", r"\| two")
-            command("cat /ext4/large.txt | cat >/ext4/copy.txt", r"op_release: freed handle for '/copy.txt'")
+            command("cat /ext4/large.txt | cat >/ext4/copy.txt")
             child.sendline("run netcat 10.0.2.100 9001 slow &")
             child.expect_exact("netcat: sent 4 bytes to 10.0.2.100:9001")
             t = time.monotonic()

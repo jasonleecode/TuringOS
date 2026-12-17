@@ -5,6 +5,7 @@
  */
 
 #include <l4/re/util/debug>
+#include <l4/sys/kip.h>
 #include <l4/sys/types.h>
 #include <l4/sys/err.h>
 #include <l4/cxx/bitfield>
@@ -358,8 +359,9 @@ public:
 
     _current_avail = 0;
 
-    L4Re::Util::Dbg().printf("VQ[%p]: num=%d d:%p a:%p u:%p\n",
-                             this, num, _desc, _avail, _used);
+    if (l4_boot_verbose())
+      L4Re::Util::Dbg().printf("VQ[%p]: num=%d d:%p a:%p u:%p\n",
+                               this, num, _desc, _avail, _used);
   }
 
   /**

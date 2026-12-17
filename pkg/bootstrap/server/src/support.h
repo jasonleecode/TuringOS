@@ -34,6 +34,8 @@ L4::Uart *uart();
 void set_stdio_uart(L4::Uart *uart);
 void ctor_init();
 
+extern bool boot_verbose;
+
 enum { Verbose_load = 0 };
 
 void init_modules_infos();

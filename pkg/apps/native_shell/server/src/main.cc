@@ -15,7 +15,10 @@
 #include <l4/devfs/devfs.h>
 #include <l4/re/env>
 #include <l4/re/l4aux.h>
+#include <l4/sys/kip.h>
+#include <l4/sys/semaphore>
 #include <l4/turingos/auth_ipc.h>
+#include <l4/turingos/service_probe.h>
 #include "commands.h"
 #include "shell_exec.h"
 #include "log.h"
@@ -120,6 +123,37 @@ static void handle_sigint(int)
  * password and never compares one itself (decompose-native_shell step ②). */
 static constexpr int MAX_LOGIN_ATTEMPTS = 3;
 
+static void wait_for_service(char const *name, l4_uint64_t deadline)
+{
+    if (l4_kip_clock(l4re_kip()) >= deadline) return;
+    auto service = L4Re::Env::env()->get_cap<void>(name);
+    if (!service.is_valid()) return;
+    auto until = l4_timeout_abs(deadline, 2);
+    if (!service_responding(service.cap(), l4_timeout(until, until)))
+        klog_warn(KLOG_SHELL, "%s startup not confirmed", name);
+}
+
+// The boot console shares its serial line with service logs. Use one deadline
+// for the whole startup handshake so a failed service cannot block the prompt.
+static void announce_shell(bool remote)
+{
+    constexpr l4_uint64_t boot_timeout_us = 1000000;
+    auto deadline = l4_kip_clock(l4re_kip()) + boot_timeout_us;
+    if (!remote) {
+        auto ready = L4Re::Env::env()->get_cap<L4::Semaphore>("drivers_ready");
+        if (ready.is_valid() &&
+            l4_error(ready->down(l4_timeout(L4_IPC_TIMEOUT_0, l4_timeout_abs(deadline, 2)))) < 0)
+            klog_warn(KLOG_SHELL, "driver startup not confirmed");
+        wait_for_service("authd", deadline);
+        wait_for_service("spawnd", deadline);
+    }
+    klog_info(KLOG_KERN, "shell ready");
+    klog_flush();
+    // syslogd accepts send-only log messages. A reply from its single server
+    // loop orders the prompt after the last accepted write and ext4 close.
+    if (!remote) wait_for_service("syslogd", deadline);
+}
+
 /* Ask authd whether (user, pass) is valid.  Fail closed: if authd is
  * unavailable, deny — the shell has no fallback credential of its own. */
 static bool auth_check(const char *user, const char *pass)
@@ -174,8 +208,7 @@ static bool do_login(bool local_echo)
     for (int attempt = 0; attempt < MAX_LOGIN_ATTEMPTS; attempt++) {
         printf("login: "); fflush(stdout);
         read_login_line(user, sizeof(user), false, local_echo);
-        /* Empty username (e.g. a bare Enter, or the prompt was clobbered by
-         * late boot logs): re-prompt rather than asking for a password. */
+        /* A bare Enter re-prompts without consuming a login attempt. */
         if (user[0] == '\0') { attempt--; continue; }
         printf("Password: "); fflush(stdout);
         read_login_line(pass, sizeof(pass), true, local_echo);
@@ -312,13 +345,13 @@ int main(int argc, char const* const* argv)
     pthread_attr_destroy(&attr);
 
     klog_init(KLOG_FILE_PATH);
-    klog_info(KLOG_KERN, "TuringOS native_shell starting");
+    klog_dbg(KLOG_SHELL, "native_shell starting");
 
     int r = Devfs::init();
     if (r < 0)
         klog_err(KLOG_KERN, "devfs: mount failed (%d)", r);
     else
-        klog_info(KLOG_KERN, "devfs: mounted");
+        klog_info(KLOG_FS, "mounted devfs at /dev");
     setup_devices();
 
     /* Networking is no longer in the shell: the netd server owns the NIC + the
@@ -332,7 +365,7 @@ int main(int argc, char const* const* argv)
         File_resolver::set_programs_library(programs_ns);
         klog_info(KLOG_KERN, "shell-exec: programs library ready");
     } else {
-        klog_warn(KLOG_KERN, "shell-exec: programs library not available");
+        klog_dbg(KLOG_SHELL, "optional programs namespace absent, using ROM");
     }
 
     signal(SIGINT, handle_sigint);
@@ -359,22 +392,21 @@ int main(int argc, char const* const* argv)
             write(STDOUT_FILENO, "\b", 1);
     };
 
-    klog_info(KLOG_KERN, "shell ready");
-    klog_flush();
+    announce_shell(local_echo);
 
     printf("\nTuringOS 1.0 (ttyS0)\n\n");
     for (;;) {
         if (do_login(local_echo)) break;
         printf("Too many login failures. Try again.\n\n");
     }
-    klog_info(KLOG_KERN, "shell: login ok");
+    klog_info(KLOG_SHELL, "login ok");
     klog_flush();
     printf("\nWelcome, %s!\n", g_login_user);
     printf("Type 'help' for available commands.\n\n");
 
     /* Heap probe: if this crashes, the heap is corrupted before readline. */
     { void *p = malloc(128); if (p) { memset(p, 0, 128); free(p); } }
-    printf("[heap probe OK]\n"); fflush(stdout);
+    if (l4_boot_verbose()) { printf("[heap probe OK]\n"); fflush(stdout); }
 
     char  *line = nullptr;
     char  *cmd_argv[MAX_ARGS];
