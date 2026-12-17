@@ -1,6 +1,7 @@
 // Fixed-priority manager for statically admitted, trusted threads.
 // Only the manager has a scheduler ceiling above 1 in this group.
 #include "policy.h"
+#include <l4/turingos/rt_sched.h>
 #include <l4/turingos/rt_policy.h>
 #include <l4/turingos/rt_trace.h>
 #include <l4/re/util/cap_alloc>
@@ -9,6 +10,8 @@
 #include <l4/sys/task>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <l4/util/util.h>
 #include <utility>
 #ifdef TURINGOS_TEST_RECOVERY
 #include "observe.h"
@@ -28,7 +31,9 @@ constexpr Time Health_us = 10000;
 }
 
 Policy policy;
-unsigned count, cpu;
+unsigned count, cpu, epoch;
+constexpr unsigned Heartbeat = 2 * Clients + 1;
+constexpr unsigned Beat_protocol = 0x528;
 L4::Cap<L4::Thread> threads[Clients];
 unsigned applied[Clients];
 // Keep the exact one-shot kernel reply capability while a lock is pending.
@@ -72,7 +77,10 @@ bool consumed(unsigned id, Time &value)
 
 bool reschedule(unsigned i, unsigned priority, unsigned quantum = 0)
 {
-  long rc = schedule(threads[i], priority, policy.actor[i].cpu, quantum);
+  auto &a = policy.actor[i];
+  long rc = a.budget.kernel() ? schedule_v1(threads[i].cap(), a.cpu, priority, quantum,
+                                             priority > 1 ? a.budget.grant_us() : 0)
+                              : schedule(threads[i], priority, a.cpu, quantum);
   if (rc && lost(i, now_us())) return false;
   if (rc) fail("scheduler", rc);
   applied[i] = priority;
@@ -85,7 +93,7 @@ bool apply_priority(unsigned i)
   auto &b = a.budget;
   bool grant = b.refill && a.effective > 1;
   if (a.active && (applied[i] != a.effective || grant)) {
-    if (!reschedule(i, a.effective, b.quantum_arg(a.quantum))) return false;
+    if (!reschedule(i, a.effective, a.quantum)) return false;
     if (grant) b.granted(now_us());
   }
   return true;
@@ -97,7 +105,7 @@ bool propagate(Time now)
   for (unsigned i = 0; i < count; ++i) {
     auto &s = policy.actor[i];
     if (!s.listening) continue;
-    unsigned from = policy.best_sender(i);
+    unsigned from = policy.best_sender(i, now);
     if (from == None) continue;
     auto &client = policy.actor[from];
     // A receiver on a different core can run as soon as the reply is sent.
@@ -159,7 +167,11 @@ bool respond(unsigned id, int rc, bool deferred, unsigned data, unsigned sender,
   mr[11] = uint32_t(b.peak_foreground >> 32);
   mr[12] = uint32_t(b.background);
   mr[13] = uint32_t(b.background >> 32);
-  if (sender != None) {
+  if (sender == None) {
+    auto served = policy.actor[id].served_us;
+    mr[8] = uint32_t(served);
+    mr[9] = uint32_t(served >> 32);
+  } else {
     auto const &a = policy.actor[sender];
     Time queued = now_us() - a.submitted;
     mr[14] = uint32_t(a.order);
@@ -263,7 +275,16 @@ void dispatch(unsigned id, l4_msgtag_t tag, L4::Cap<L4::Thread> &incoming)
       || (op == Register ? !mapped : tag.items() != 0)) rc = EPROTO;
   else if (now >= until) rc = ETIMEDOUT;
   else if (op == Register) {
-    if (threads[id].is_valid()) rc = EALREADY;
+    if (threads[id].is_valid()) {
+      // A short registration reply may have been lost. Only the identical
+      // thread on this private gate may retrieve its current generation.
+      auto same = L4Re::Env::env()->task()->cap_equal(threads[id], incoming);
+      if (epoch && a.active && !generation && l4_error(same) >= 0 && same.label() == 1) {
+        respond(id, 0, false, a.generation);
+        return;
+      }
+      rc = EALREADY;
+    }
     else if (!(rc = a.activate(generation))) {
       threads[id] = incoming;
       incoming = L4Re::Util::cap_alloc.alloc<L4::Thread>();
@@ -327,17 +348,38 @@ void dispatch(unsigned id, l4_msgtag_t tag, L4::Cap<L4::Thread> &incoming)
     // when the caller timed out before the acknowledgement.
     if (op == Lock || op == Try_lock) policy.unlock(id, arg, now_us(), deliver);
     if (op == Begin) policy.finish(id);
-    if (op == Register) {
+    if (op == Register && !epoch) {
       reschedule(id, 1);
       a.active = false;
+      L4Re::Util::cap_alloc.free(threads[id], L4Re::This_task);
+      threads[id] = L4::Cap<L4::Thread>();
+      applied[id] = 0;
     }
     update(now_us());
   }
 }
 }
 
+static int watch(unsigned expected)
+{
+  auto env = L4Re::Env::env();
+  auto ep = env->get_cap<void>("alive");
+  if (!ep.is_valid() || schedule(env->main_thread(), 101, 1)) return 2;
+  unsigned failures = 0;
+  for (;;) {
+    auto u = l4_utcb();
+    auto t = l4_timeout_abs_u(now_us() + 30000, 2, u);
+    auto tag = l4_ipc_call(ep.cap(), u, l4_msgtag(Beat_protocol, 0, 0, 0), l4_timeout(t,t));
+    if (!l4_msgtag_has_error(tag) && tag.label() == Beat_protocol && tag.words() == 1
+        && l4_utcb_mr_u(u)->mr[0] == expected) failures = 0;
+    else if (++failures >= 3) return 75;
+    l4_sleep(35);
+  }
+}
+
 int main(int argc, char **argv)
 {
+  if (argc == 3 && !strcmp(argv[1], "watch")) return watch(atoi(argv[2]));
 #ifdef TURINGOS_TEST_RECOVERY
   Recovery::origin(__builtin_frame_address(0));
 #endif
@@ -346,6 +388,15 @@ int main(int argc, char **argv)
   if (l4_error(env->scheduler()->info(nullptr, &mask)) || !mask.map) fail("CPU set");
   cpu = __builtin_ctzl(mask.map);
   if (auto rc = schedule(env->main_thread(), Manager_prio, cpu)) fail("manager", rc);
+  auto alive = env->get_cap<void>("alive");
+  if (alive.is_valid()) {
+    if (argc < 3 || argv[1][0] != '@' || argv[1][1] < '0' || argv[1][1] > '3'
+        || argv[1][2] || l4_error(l4_rcv_ep_bind_thread(alive.cap(), env->main_thread().cap(),
+                                                       Heartbeat << 2))) fail("heartbeat");
+    epoch = argv[1][1] - '0';
+    ++argv;
+    --argc;
+  }
   count = argc - 1;
   if (!count || count > Clients) fail("admission size");
   for (unsigned i = 0; i < count; ++i) {
@@ -354,6 +405,10 @@ int main(int argc, char **argv)
     auto &a = policy.actor[i];
     auto &b = a.budget;
     a.cpu = cpu;
+    if (alive.is_valid()) {
+      a.generation = epoch << 10;
+      a.generation_limit = a.generation + 1023;
+    }
     if (!a.configure(argv[i+1], gate, count) || a.cpu >= sizeof(mask.map)*8
         || !(mask.map & (1UL << a.cpu)) || (a.migration_mask & ~mask.map)
         || (a.migration_mask && !a.may_migrate(a.cpu))
@@ -370,16 +425,18 @@ int main(int argc, char **argv)
     snprintf(name, sizeof(name), "reset_%s", gate);
     auto reset = env->get_cap<void>(name);
     if (reset.is_valid()) {
-      // A restarting worker cannot carry private pthread state, a budget,
-      // or outstanding outgoing calls across process instances.
-      if (a.locks || b.limit || a.server != None || a.pool ||
-          l4_error(l4_rcv_ep_bind_thread(reset.cap(), env->main_thread().cap(),
+      // Revoke poisons orphaned locks and cancels delivered messages.
+      // The new instance starts with an empty request and budget ledger.
+      if (l4_error(l4_rcv_ep_bind_thread(reset.cap(), env->main_thread().cap(),
                                         (Clients+i+1) << 2))) fail("supervisor gate");
       a.supervised = true;
     }
   }
   auto incoming = L4Re::Util::cap_alloc.alloc<L4::Thread>();
   if (!incoming.is_valid()) fail("receive slot");
+#ifdef TURINGOS_TEST_RECOVERY
+  if (!epoch) Recovery::stack("rtmgr", "startup");
+#endif
   Time tick = now_us() + Tick_us;
   Time health = 0;
   auto u = l4_utcb();
@@ -407,7 +464,10 @@ int main(int argc, char **argv)
     if (!l4_msgtag_has_error(tag)) {
       unsigned port = label >> 2;
       auto old_slot = incoming.cap();
-      if (port && port <= count) dispatch(port-1, tag, incoming);
+      if (port == Heartbeat && tag.label() == Beat_protocol && !tag.words() && !tag.items()) {
+        l4_utcb_mr_u(u)->mr[0] = epoch;
+        current.reply(l4_msgtag(Beat_protocol, 1, 0, 0), u);
+      } else if (port && port <= count) dispatch(port-1, tag, incoming);
       else if (port > Clients && port <= Clients + count) revoke(port-Clients-1, tag);
       else current.reset();
       if (tag.items() && incoming.cap() == old_slot)
@@ -432,6 +492,19 @@ int main(int argc, char **argv)
     if (changed) update(now);
 #ifdef TURINGOS_TEST_RECOVERY
     if (policy.actor[0].generation == 3) Recovery::observe("rtmgr", 60, 150);
+    // Only the dedicated recovery executable contains these fault points.
+    if (alive.is_valid() && policy.actor[0].generation == 3 && policy.actor[1].order > 170) {
+      Recovery::stack("rtmgr", "exit");
+      printf("RT_MANAGER inject=exit epoch=0\n");
+      fflush(stdout);
+      return 82;
+    }
+    if (epoch == 1 && policy.actor[1].order > 15) {
+      Recovery::stack("rtmgr", "stall");
+      printf("RT_MANAGER inject=stall epoch=1\n");
+      fflush(stdout);
+      for (;;) l4_sleep(1000);
+    }
 #endif
   }
 }

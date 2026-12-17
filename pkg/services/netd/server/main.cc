@@ -22,7 +22,10 @@
 #include <cstdlib>
 #include <cstdarg>
 #include <cerrno>
-#include <set>
+#include "rpc_queue.h"
+#include <atomic>
+#include <l4/re/util/reply_cap_hooks>
+#include <l4/sys/kip.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -177,10 +180,6 @@ static bool net_stack_init()
 /* ------------------------------------------------------------------ */
 namespace {
 
-/* Open TCP connection handles.  Phase 1 uses the lwIP fd directly as the
- * opaque handle; the set guards against clients passing fds we never opened. */
-static std::set<int> g_open_handles;
-
 /* ---- ICMP ping helpers (ported from native_shell's cmd_ping.cc) ---- */
 #define PING_DATA_SIZE  56u
 #define PING_PKT_SIZE   (sizeof(struct icmp_echo_hdr) + PING_DATA_SIZE)
@@ -201,8 +200,8 @@ static uint16_t icmp_chksum(const void *data, size_t len)
  * the main server.loop stays responsive to other clients.  lwIP is thread-safe
  * (its tcpip thread + per-socket locking), so blocking socket calls here are
  * fine.  Started by the udp_echo / tcp_echo RPCs; run until netd exits. */
-static volatile bool g_udp_echo_running = false;
-static volatile bool g_tcp_echo_running = false;
+static std::atomic<bool> g_udp_echo_running = false;
+static std::atomic<bool> g_tcp_echo_running = false;
 
 static void *udp_echo_thread(void *arg)
 {
@@ -286,48 +285,64 @@ static bool spawn_worker(void *(*fn)(void *), void *arg)
 class Net_impl : public L4::Epiface_t<Net_impl, Net_svr>
 {
 public:
+  unsigned lane = 0;
+  Net::Handles<16> handles;
+  unsigned opened = 0;
+  void rollback()
+  {
+    int fd = handles.get(opened, true);
+    if (fd >= 0) lwip_close(fd);
+  }
+  long save(int fd, l4_uint32_t &handle)
+  {
+    opened = handles.add(fd, lane);
+    if (!opened) {
+      lwip_close(fd);
+      return -L4_ENOMEM;
+    }
+    handle = opened;
+    return 0;
+  }
+
+  // No blocking connect or read on the public dispatch thread. All sockets
+  // are nonblocking, with finite polls only on their owning worker.
   long op_tcp_connect(Net_svr::Rights, l4_uint32_t ip_be, l4_uint16_t port,
                       l4_uint32_t &handle)
   {
-    if (!g_net_stack_ready)
-      return -L4_ENODEV;
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0)
-      return -L4_ENOMEM;
-
-    struct sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(port);
-    addr.sin_addr.s_addr = ip_be;          /* already network byte order */
-
-    if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr),
-                sizeof(addr)) < 0) {
-      close(fd);
+    if (!g_net_stack_ready) return -L4_ENODEV;
+    int fd = lwip_socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -L4_ENOMEM;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = ip_be;
+    if (lwip_fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+      lwip_close(fd);
       return -L4_EIO;
     }
-
-    /* Bound recv() so a client that waits for data (e.g. mqtt sub) lets netd's
-     * server.loop poll instead of blocking it indefinitely.  op_recv maps the
-     * timeout to EAGAIN; the client can retry. */
-    struct timeval rtv = { 2, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-
-    g_open_handles.insert(fd);
-    handle = (l4_uint32_t)fd;
-    printf("[netd] tcp_connect -> handle %u (%s:%u)\n",
-           handle, inet_ntoa(addr.sin_addr), port);
-    return L4_EOK;
+    if (lwip_connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+      pollfd probe{fd, POLLOUT, 0};
+      int error = 0;
+      socklen_t length = sizeof(error);
+      if (errno != EINPROGRESS || lwip_poll(&probe, 1, 2000) <= 0
+          || !(probe.revents & POLLOUT)
+          || lwip_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) || error) {
+        lwip_close(fd);
+        return -L4_EIO;
+      }
+    }
+    return save(fd, handle);
   }
 
   long op_send(Net_svr::Rights, l4_uint32_t handle,
                L4::Ipc::Array_ref<char const> data, l4_uint32_t &sent)
   {
-    int fd = (int)handle;
-    if (g_open_handles.find(fd) == g_open_handles.end())
+    int fd = handles.get(handle);
+    if (fd < 0)
       return -L4_EINVAL;
 
-    ssize_t n = ::send(fd, data.data, data.length, 0);
+    ssize_t n = lwip_send(fd, data.data, data.length, MSG_DONTWAIT);
+    if (n < 0 && (errno == EAGAIN)) return -L4_EAGAIN;
     if (n < 0)
       return -L4_EIO;
     sent = (l4_uint32_t)n;
@@ -337,17 +352,19 @@ public:
   long op_recv(Net_svr::Rights, l4_uint32_t handle, l4_uint32_t max,
                L4::Ipc::Array_ref<char> &data)
   {
-    int fd = (int)handle;
-    if (g_open_handles.find(fd) == g_open_handles.end())
+    int fd = handles.get(handle);
+    if (fd < 0)
       return -L4_EINVAL;
 
     if (max > sizeof(_rxbuf))
       max = sizeof(_rxbuf);
 
-    ssize_t n = ::recv(fd, _rxbuf, max, 0);   /* bounded by SO_RCVTIMEO */
+    pollfd probe{fd, POLLIN, 0};
+    if (max && !lwip_poll(&probe, 1, 20)) return -L4_EAGAIN;
+    ssize_t n = lwip_recv(fd, _rxbuf, max, MSG_DONTWAIT);
     if (n < 0)
       {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        if (errno == EAGAIN)
           return -L4_EAGAIN;
         else
           return -L4_EIO;
@@ -360,12 +377,9 @@ public:
 
   long op_close(Net_svr::Rights, l4_uint32_t handle)
   {
-    int fd = (int)handle;
-    auto it = g_open_handles.find(fd);
-    if (it == g_open_handles.end())
-      return -L4_EINVAL;
-    close(fd);
-    g_open_handles.erase(it);
+    int fd = handles.get(handle, true);
+    if (fd < 0) return -L4_EINVAL;
+    lwip_close(fd);
     return L4_EOK;
   }
 
@@ -409,10 +423,10 @@ public:
           {
             ip4_addr_t bc; bc.addr = ip->addr | ~nm->addr;
             char ips[16], nms[16], bcs[16], gws[16];
-            snprintf(ips, sizeof(ips), "%s", ip4addr_ntoa(ip));
-            snprintf(nms, sizeof(nms), "%s", ip4addr_ntoa(nm));
-            snprintf(bcs, sizeof(bcs), "%s", ip4addr_ntoa(&bc));
-            snprintf(gws, sizeof(gws), "%s", ip4addr_ntoa(gw));
+            ip4addr_ntoa_r(ip, ips, sizeof(ips));
+            ip4addr_ntoa_r(nm, nms, sizeof(nms));
+            ip4addr_ntoa_r(&bc, bcs, sizeof(bcs));
+            ip4addr_ntoa_r(gw, gws, sizeof(gws));
             app("        inet %s  netmask %s  broadcast %s\n", ips, nms, bcs);
             app("        gateway %s\n", gws);
           }
@@ -634,44 +648,39 @@ public:
   {
     if (!g_net_stack_ready)
       return -L4_ENODEV;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = lwip_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
       return -L4_ENOMEM;
     int on = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    lwip_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
     struct sockaddr_in addr{};
     addr.sin_family      = AF_INET;
     addr.sin_port        = htons((uint16_t)port);
     addr.sin_addr.s_addr = INADDR_ANY;
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0
-        || listen(fd, 1) < 0)
-      { close(fd); return -L4_EIO; }
-    fcntl(fd, F_SETFL, O_NONBLOCK);      /* non-blocking accept (poll) */
-    g_open_handles.insert(fd);
-    lhandle = (l4_uint32_t)fd;
-    printf("[netd] tcp_listen on port %u -> handle %u\n", port, lhandle);
-    return L4_EOK;
+    if (lwip_bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0
+        || lwip_listen(fd, 1) < 0)
+      { lwip_close(fd); return -L4_EIO; }
+    if (lwip_fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+      lwip_close(fd);
+      return -L4_EIO;
+    }
+    return save(fd, lhandle);
   }
 
-  long op_tcp_accept(Net_svr::Rights, l4_uint32_t lhandle,
-                     l4_uint32_t &chandle)
+  long op_tcp_accept(Net_svr::Rights, l4_uint32_t lhandle, l4_uint32_t &chandle)
   {
-    int lfd = (int)lhandle;
-    if (g_open_handles.find(lfd) == g_open_handles.end())
-      return -L4_EINVAL;
-    struct sockaddr_in cli{};
-    socklen_t cl = sizeof(cli);
-    int cfd = accept(lfd, (struct sockaddr *)&cli, &cl);
-    if (cfd < 0)
-      { chandle = 0; return L4_EOK; }    /* nothing pending yet */
-    // Incoming terminal sessions poll on the shared RPC thread.
-    struct timeval rtv = { 0, 20000 };
-    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-    g_open_handles.insert(cfd);
-    chandle = (l4_uint32_t)cfd;
-    printf("[netd] tcp_accept -> conn handle %u from %s\n",
-           chandle, inet_ntoa(cli.sin_addr));
-    return L4_EOK;
+    int fd = handles.get(lhandle);
+    if (fd < 0) return -L4_EINVAL;
+    int conn = lwip_accept(fd, nullptr, nullptr);
+    if (conn < 0) {
+      chandle = 0;
+      return errno == EAGAIN ? 0 : -L4_EIO;
+    }
+    if (lwip_fcntl(conn, F_SETFL, O_NONBLOCK) < 0) {
+      lwip_close(conn);
+      return -L4_EIO;
+    }
+    return save(conn, chandle);
   }
 
 private:
@@ -679,13 +688,139 @@ private:
    * (UTCB), which caps a single reply at well under 2 KiB. */
   char _rxbuf[1600];
   /* Text buffer for the formatted-output ops (ifconfig / ping / dhcp).  Single
-   * client, so these never overlap. */
+   * request per worker, so these never overlap. */
   char _txtbuf[2000];
 };
 
+struct Job {
+  L4::Reply_cap reply;
+  l4_msgtag_t tag;
+  unsigned rights;
+  l4_uint64_t expires;
+  l4_umword_t data[L4_UTCB_GENERIC_DATA_SIZE];
+};
+
+class Worker : public L4::Epiface_t0<Net_svr> {
+  L4::Cap<void> completion;
+  std::atomic<Job *> ready{nullptr};
+  // One additional slot is reserved for descriptor cleanup.
+  Net::Queue<Job, 5, 1> queue;
+  pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t available = PTHREAD_COND_INITIALIZER;
+  Net_impl impl;
+  static void *run(void *arg)
+  {
+    auto self = static_cast<Worker *>(arg);
+    auto u = l4_utcb();
+    for (;;) {
+      pthread_mutex_lock(&self->lock);
+      while (!self->queue.front()) pthread_cond_wait(&self->available, &self->lock);
+      auto job = self->queue.front();
+      pthread_mutex_unlock(&self->lock);
+      auto &impl = self->impl;
+      impl.opened = 0;
+      auto response = l4_msgtag(-L4_EAGAIN, 0, 0, 0);
+      if (l4_kip_clock(l4re_kip()) < job->expires) {
+        memcpy(l4_utcb_mr_u(u)->mr, job->data, job->tag.words() * sizeof(l4_umword_t));
+        response = impl.dispatch(job->tag, job->rights, u);
+      }
+      // The client is doing a closed receive from the public server
+      // thread. Complete the reply there via our private gate.
+      job->tag = response;
+      memcpy(job->data, l4_utcb_mr_u(u)->mr, response.words() * sizeof(l4_umword_t));
+      self->ready.store(job, std::memory_order_release);
+      auto ack = l4_ipc_call(self->completion.cap(), u, l4_msgtag(1, 0, 0, 0), L4_IPC_NEVER);
+      if (l4_error(ack) && impl.opened) impl.rollback();
+      pthread_mutex_lock(&self->lock);
+      self->queue.finish();
+      pthread_mutex_unlock(&self->lock);
+    }
+  }
+
+public:
+  l4_msgtag_t dispatch(l4_msgtag_t, unsigned, l4_utcb_t *u) override
+  {
+    auto job = ready.exchange(nullptr, std::memory_order_acquire);
+    if (!job) return l4_msgtag(-L4_EINVAL, 0, 0, 0);
+    memcpy(l4_utcb_mr_u(u)->mr, job->data, job->tag.words() * sizeof(l4_umword_t));
+    auto rc = job->reply.reply(job->tag, u);
+    return l4_msgtag(rc, 0, 0, 0);
+  }
+
+  bool start(unsigned n, L4Re::Util::Object_registry *registry)
+  {
+    completion = registry->register_obj(this);
+    if (!completion.is_valid()) return false;
+    impl.lane = n;
+    return spawn_worker(run, this);
+  }
+  bool enqueue(Job &&request)
+  {
+    pthread_mutex_lock(&lock);
+    auto job = queue.reserve(request.expires == UINT64_MAX);
+    if (job) {
+      *job = cxx::move(request);
+      pthread_cond_signal(&available);
+    }
+    pthread_mutex_unlock(&lock);
+    return job != nullptr;
+  }
+};
+
+class Endpoint : public L4::Epiface_t0<Net_svr> {
+  Net_impl immediate;
+  Worker workers[Net::Tcp_workers + 1];
+  unsigned next = 0;
+
+public:
+  bool start(L4Re::Util::Object_registry *registry)
+  {
+    for (unsigned n = 0; n <= Net::Tcp_workers; ++n)
+      if (!workers[n].start(n, registry)) return false;
+    return true;
+  }
+  l4_msgtag_t dispatch(l4_msgtag_t tag, unsigned rights, l4_utcb_t *u) override
+  {
+    if (tag.items() || tag.words() > L4_UTCB_GENERIC_DATA_SIZE)
+      return l4_msgtag(-L4_EINVAL, 0, 0, 0);
+    if (tag.label() != 0x5904)
+      return immediate.dispatch(tag, rights, u);
+    if (!tag.words()) return l4_msgtag(-L4_EINVAL, 0, 0, 0);
+    auto data = l4_utcb_mr_u(u)->mr;
+    int op;
+    memcpy(&op, data, sizeof(op));
+    using R = Net_svr::Rpcs;
+    if (op == R::Rpc<Net_svr::ifconfig_t>::Opcode)
+      return immediate.dispatch(tag, rights, u);
+    unsigned lane = Net::Tcp_workers;
+    if (op == R::Rpc<Net_svr::tcp_connect_t>::Opcode || op == R::Rpc<Net_svr::tcp_listen_t>::Opcode)
+      lane = next++ % Net::Tcp_workers;
+    if (op == R::Rpc<Net_svr::send_t>::Opcode || op == R::Rpc<Net_svr::recv_t>::Opcode
+        || op == R::Rpc<Net_svr::close_t>::Opcode || op == R::Rpc<Net_svr::tcp_accept_t>::Opcode) {
+      unsigned handle;
+      if (tag.words() * sizeof(*data) < sizeof(op) + sizeof(handle))
+        return l4_msgtag(-L4_EINVAL, 0, 0, 0);
+      memcpy(&handle, reinterpret_cast<char *>(data) + sizeof(op), sizeof(handle));
+      lane = handle % Net::Tcp_workers;
+    }
+    Job request{};
+    request.tag = tag;
+    request.rights = rights;
+    request.expires = op == R::Rpc<Net_svr::close_t>::Opcode
+                      ? UINT64_MAX : l4_kip_clock(l4re_kip()) + 250000;
+    memcpy(request.data, data, tag.words() * sizeof(*data));
+    auto reply = server_iface()->take_reply_cap();
+    if (!reply) return l4_msgtag(reply.error(), 0, 0, 0);
+    request.reply = cxx::move(reply).result();
+    if (!workers[lane].enqueue(cxx::move(request)))
+      request.reply.reply(l4_msgtag(-L4_EAGAIN, 0, 0, 0), u);
+    return l4_msgtag(-L4_ENOREPLY, 0, 0, 0);
+  }
+};
 } // namespace
 
-static L4Re::Util::Registry_server<L4Re::Util::Br_manager_hooks> server;
+using Hooks = L4Re::Util::Reply_cap_hooks<L4Re::Util::Br_manager_hooks>;
+static L4Re::Util::Registry_server<Hooks> server;
 
 int main()
 {
@@ -698,7 +833,8 @@ int main()
     printf("[netd] WARNING: network stack init failed — RPCs will return "
            "-ENODEV\n");
 
-  static Net_impl impl;
+  static Endpoint impl;
+  if (!impl.start(server.registry())) return 1;
 
   /* Bind the ned-provided service gate ("svr") so native_shell's pre-wired
    * netd channel reaches us. */

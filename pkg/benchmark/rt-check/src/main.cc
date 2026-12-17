@@ -1,6 +1,11 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "../../bench_runtime.h"
 #include <sys/mman.h>
+#include <l4/turingos/rt_sched.h>
 #include <time.h>
+#include <stdint.h>
 #include <initializer_list>
 
 namespace {
@@ -49,6 +54,9 @@ void *waiter(void *)
 
 int main()
 {
+  if (Rt::schedule_v1(pthread_l4_cap(pthread_self()), 0, 20, 2000, 1000) != -L4_ENOSYS)
+    Bench::fail("RT ABI on ordinary kernel");
+  puts("RT_ABI PASS ordinary=unsupported");
   // Model the nonzero realtime offset that a machine with an RTC supplies.
   timespec wall;
   check(clock_gettime(CLOCK_REALTIME, &wall));
@@ -80,9 +88,17 @@ int main()
     Bench::join(successor);
     check(pthread_mutex_destroy(&mutex));
   }
-  if (mlockall(MCL_CURRENT) != -1 || errno != ENOSYS ||
-      mlock(&mutex, sizeof mutex) != -1 || errno != ENOSYS)
-    Bench::fail("unsupported mlock");
+  if (mlockall(0) != -1 || errno != EINVAL ||
+      mlock(reinterpret_cast<void *>(~uintptr_t(1)), 8) != -1 || errno != EINVAL)
+    Bench::fail("invalid memory lock");
+  if (mlock(&mutex, sizeof mutex) || munlock(&mutex, sizeof mutex))
+    Bench::fail("range memory lock", errno);
+  if (mlockall(MCL_CURRENT | MCL_FUTURE)) Bench::fail("eager memory", errno);
+  auto p = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) Bench::fail("future mapping", errno);
+  static_cast<volatile char *>(p)[4096] = 9;
+  if (munlockall() || munmap(p, 8192) || !mlock(p, 8192)) Bench::fail("unmapped lock");
+  puts("RT_MLOCK PASS current=1 future=1 unmapped=denied");
   puts("RT_LOCK PASS types=4 exhausted=2");
   return 0;
 }

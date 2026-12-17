@@ -9,7 +9,7 @@ patch="$PWD/patches/kernel-am33xx.patch"
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -O2 -I"$temp/src/lib/libk/arm" \
   tests/host/bbb_devices_test.cc -o "$temp/bbb"
 "$temp/bbb"
-for test in pkg/services/netd/tests/tx_ring_test.cc pkg/benchmark/tests/latency_stats_test.cc \
+for test in pkg/services/netd/tests/rpc_queue_test.cc pkg/services/netd/tests/tx_ring_test.cc pkg/benchmark/tests/latency_stats_test.cc \
             pkg/benchmark/tests/rt_status_test.cc pkg/services/rtmgr/tests/policy_test.cc; do
     "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pthread -O2 "$test" -o "$temp/test"
     "$temp/test"

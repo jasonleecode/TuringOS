@@ -7,6 +7,19 @@ from ci_realtime import boot, result
 
 def verify(output):
     result(output, "RT_PROBE exiting without Close")
+    result(output, "RT_NATIVE receiver=45 inherited=80 grant=4000")
+    last = 125
+    for epoch, mode in ((1, "exit"), (2, "stall")):
+        result(output, f"RT_MANAGER inject={mode} epoch={epoch-1}")
+        result(output, f"RT_MANAGER restart epoch={epoch}")
+        result(output, f"RT_MANAGER input epoch={epoch}")
+        result(output, f"RT_MANAGER device instance={1024*epoch+1}")
+        value, seq = result(output, rf"RT_MANAGER resumed instance={1024*epoch+1} output=([01]) seq=(\d+)")
+        if seq <= last or value != seq % 2:
+            raise RuntimeError("manager recovery replayed an old command")
+        last = seq
+    if "RT_MANAGER offline" in output or "RT_MANAGER restart epoch=3" in output:
+        raise RuntimeError("unstable manager")
     orphan, = result(output, r"RT_CANCEL PASS peer=2 revoked=25 late=1 request=(\d+)")
     blocked, = result(output, r"RT_LEASE PASS blocked=(\d+) reclaimed=1")
     timed, = result(output, r"RT_CANCEL PASS peer=1 revoked=25 late=1 request=(\d+)")
@@ -41,6 +54,15 @@ def verify(output):
     if not orphan < requests[0] < timed < requests[1]:
         raise RuntimeError("replayed or out-of-order device requests")
     for thread in ("rtmgr", "input", "control", "temp0"):
+        phases = ["startup"]
+        if thread in ("rtmgr", "input"):
+            phases.extend(["exit", "stall"])
+        elif thread == "temp0":
+            phases.extend(["exit", "late"])
+        for phase in phases:
+            stack, = result(output, rf"RT_STACK thread={thread} phase={phase} depth=(\d+)")
+            if not 0 < stack < 32768:
+                raise RuntimeError(f"stack sample out of range for {thread} during {phase}")
         n = 90 if thread == "rtmgr" else 30
         depth, entries = result(output, rf"RT_STEADY thread={thread} samples={n} faults=0 "
                                        r"heap_calls=0 stack_depth=(\d+) entries=(\d+)")
@@ -53,4 +75,4 @@ def verify(output):
 
 
 if __name__ == "__main__":
-    verify(boot("control-recovery", memory="64M", timeout=10))
+    verify(boot("control-recovery", memory="64M", timeout=15))

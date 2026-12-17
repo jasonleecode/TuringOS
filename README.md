@@ -56,7 +56,7 @@ ENTRY=native-shell ./build.sh --board virt all
 | 验证中断亲和性与负载隔离 | [`rt-affinity`](tests/qemu/ci_affinity.py) | 对照 `rt-policy` 检查两个 CPU 的 GIC 确认记录 |
 | 复现同核优先级反转 | [`rt-policy`](docs/architecture/rt-policy.md) | 检查继承、协作预算和中断路由 |
 | 验证内核预算、跨核继承和线程故障恢复 | [`rt-service`](docs/architecture/rt-service.md) | 检查 `RT_STALL`、`RT_CHAIN`、`RT_KERNEL_BUDGET` 和 `RT_POOL` |
-| 测试客户端失联和温度驱动进程重启 | [`control-recovery`](docs/architecture/rt-validation.md#整机故障注入) | 仅用于实验。自动终止测试客户端和两代驱动，检查采样恢复与稳态开销 |
+| 测试客户端失联和温度驱动进程重启 | [`control-recovery`](docs/architecture/rt-validation.md#整机故障注入) | 仅用于实验。注入客户端退出、两代驱动退出、管理器退出和卡死，检查恢复与稳态开销 |
 
 `control-demo` 在 CPU 1 运行输入与控制线程，`control-shared` 让两者与普通应用共享 CPU 0。两个入口使用同一个开发内核和 CPU 0 上的 `temp0` 驱动。QEMU 中的温度值和控制输出均为模拟数据。可执行 `svc restart temp0`，再用 `run rtstat` 查看新实例和旧句柄拒绝次数。独立实时实验镜像自动执行测试，没有交互式 Shell 或桌面。
 
@@ -65,7 +65,7 @@ ENTRY=control-demo ./build.sh --board virt all
 ./run_qemu_virt.sh --cfg control-demo --smp 2 --headless
 ```
 
-**实时能力边界**　`rt-service` 与 `control-recovery` 使用实验内核。前者验证前台 CPU 预算，额度耗尽后线程降至后台，仍可使用空闲 CPU。后者用内核计数器检查故障恢复。QEMU 回归验证了功能，实体板上的最坏响应时间和可承受的干扰范围仍待测量。
+**实时能力边界**　virt 的 `control-demo`、`control-shared`、`control-recovery` 和 `rt-service` 启用实验内核。内核按前台 CPU 时间扣减额度，耗尽后降至后台。控制入口还验证同步 IPC 提权和服务恢复。`run rtstat` 查看控制状态，`run rtstat --device` 测试只读 `/dev/temp0`。QEMU 结果用于功能回归，实体板的最坏响应时间和干扰范围仍待测量。
 
 ## 目标板和工具链
 

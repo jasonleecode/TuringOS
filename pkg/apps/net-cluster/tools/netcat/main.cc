@@ -26,6 +26,7 @@ int main(int argc,char **argv)
     sent += n;
   }
   printf("netcat: sent %u bytes to %s:%ld\n",(unsigned)sent,argv[1],port);
+  fflush(stdout);
   char buf[1600];
   ssize_t n = recv(fd,buf,sizeof(buf),0);
   if (n < 0) perror("netcat: recv");

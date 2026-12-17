@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cassert>
 #include <thread>
+#include "../rt-loop/src/deadline.h"
 
 int main()
 {
@@ -29,7 +30,30 @@ int main()
   writer.join();
   assert(page.read(s) && s.completed == count && s.updated_ns == count * tick);
   assert(s.sum_ns == uint64_t(count) * (count + 1) / 2);
-  s.failed = 1;
+  Rt_status::Control control;
+  unsigned writes = 0;
+  Board::Deadline d;
+  assert(!d.arm(0, 0, 1));
+  assert(!d.arm(500, 500, 1000));
+  assert(!d.arm(500, 499, 499));
+  assert(!d.arm(500, 499, 1800500));
+  assert(d.arm(500, 499, 1500500));
+  assert(!d.commit(1800500, [&] { ++writes; }));
+  assert(!d.commit(2100500, [&] { ++writes; }));
+  assert(writes == 0 && d.commit(1800499, [&] { ++writes; }) && writes == 1);
+  assert(!control.enable(s, true, 1));
+  assert(control.enable(s, true, 2));
+  assert(!control.enable(s, false, 3));
+  assert(!control.enable(s, true, 4));
+  ++s.instance;
+  assert(!control.enable(s, true, 5));
+  assert(control.enable(s, true, 6));
+  s.output = s.sample_valid = 1;
+  for (unsigned i = 0; i < control.Max_missing; ++i) {
+    assert(!s.failed);
+    assert(!control.enable(s, false, i + 7));
+  }
+  assert(!s.output && !s.sample_valid && s.failed && !control.enable(s, true, 99));
   page.publish(s);
   assert(page.read(s) && s.failed);
 }

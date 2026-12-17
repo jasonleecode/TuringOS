@@ -1,3 +1,4 @@
+#include <l4/turingos/rt_sched.h>
 #include "../../bench_runtime.h"
 #include "schedule.h"
 #include <l4/turingos/rt_policy.h>
@@ -34,17 +35,23 @@ Status_info status(Client const &c)
   return info;
 }
 
-void capture(Trace &t, unsigned cpu, unsigned priority)
+void capture(Trace &t, Client const &client, unsigned cpu, unsigned priority)
 {
-  if (!t.capture(self())) Bench::fail("kernel trace");
-  unsigned inputs = 0, outputs = 0, calls = 0;
+  // Cross-CPU accounting can overwrite all eight records before a
+  // reply. Check the call counter across the real round trip, and keep
+  // the short trace for the resume CPU and inherited priority.
+  if (!t.capture(self())) Bench::fail("initial trace");
+  auto calls = t.calls;
+  if (status(client).priority != priority) Bench::fail("trace priority", cpu);
+  Bench::sleep_until_us(now_us() + 500);
+  if (!t.capture(self()) || calls == t.calls) Bench::fail("IPC trace", cpu);
+  bool resumed = false, switched = false;
   for (unsigned i = 0; i < t.count; ++i) {
     auto const &e = t.events[i];
-    if (e.kind == Trace::In && e.cpu == cpu && e.priority == priority) ++inputs;
-    if (e.kind == Trace::Out) ++outputs;
-    if (e.kind == Trace::Call) ++calls;
+    if (e.kind == Trace::In && e.cpu == cpu && e.priority == priority) resumed = true;
+    if (e.kind == Trace::Out) switched = true;
   }
-  if (!inputs || !outputs || !calls) Bench::fail("trace events", t.sequence);
+  if (!resumed || !switched) Bench::fail("trace events", cpu);
 }
 
 void report(Trace const &t, unsigned cpu)
@@ -55,7 +62,6 @@ void report(Trace const &t, unsigned cpu)
 
 void check_resume(Trace &t, unsigned cpu)
 {
-  Bench::sleep_until_us(now_us() + 400);
   if (!t.capture(self())) Bench::fail("resume trace");
   for (unsigned i = t.count; i; --i) {
     auto const &e = t.events[i-1];
@@ -145,12 +151,14 @@ unsigned sample(Message const &m, Time &ack)
   return mr[0];
 }
 
+std::atomic<unsigned> owner_refill_us{0};
+
 void *owner(void *)
 {
   prefault();
   Client c(gate("owner"));
   check(c.join(self(), end()), "owner admission");
-  check(bind_pthread(gate("owner")), "owner binding");
+  check(bind_pthread(gate("owner"), c.instance()), "owner binding");
   check(pthread_mutex_lock(&lock), "owner lock");
   check(pthread_mutex_lock(&repair), "repair owner");
   check(pthread_mutex_lock(&discard), "discard owner");
@@ -175,7 +183,21 @@ void *owner(void *)
     Bench::sleep_until_us(now_us() + 500);
   }
   Trace t0{};
-  capture(t0, 0, 80);
+  capture(t0, c, 0, 80);
+  // Deplete the actual holder while the RTC request is blocked on it.
+  Kernel_budget k{};
+  do {
+    if (now_us() > limit || !k.capture(self())) Bench::fail("owner depletion");
+  } while (k.priority == 80);
+  if (k.priority != 1 || k.used < k.grant || !k.stops) Bench::fail("owner ceiling");
+  auto depleted = now_us();
+  auto grants = k.grants;
+  do {
+    Bench::sleep_until_us(now_us() + 500);
+    if (now_us() > limit || !k.capture(self())) Bench::fail("owner refill");
+  } while (k.priority == 1);
+  if (k.priority != 80 || k.grants <= grants) Bench::fail("owner donation after refill");
+  owner_refill_us = now_us() - depleted;
   check(pthread_mutex_unlock(&lock), "release");
   if (status(c).priority != 10) Bench::fail("owner priority");
   report(t0, 0);
@@ -237,7 +259,7 @@ void device(Client const &c)
     Bench::sleep_until_us(now_us() + 500);
   }
   check(c.join(self(), end()), "service admission");
-  check(bind_pthread(gate("policy")), "service binding");
+  check(bind_pthread(gate("policy"), c.instance()), "service binding");
   timespec expired{};
   if (pthread_mutex_timedlock(&lock, &expired) != ETIMEDOUT) Bench::fail("expired busy");
   unsigned reads = 0, seconds = 0;
@@ -271,7 +293,7 @@ void device(Client const &c)
         queued = m.queued_us;
         received = delivered;
         if (status(c).priority != 80) Bench::fail("busy service donation");
-        capture(t1, 1, 80);
+        capture(t1, c, 1, 80);
       }
       check(pthread_mutex_unlock(&lock), "unlock");
       // Do not hold the mutex across a device wait. Share one hardware sample
@@ -306,6 +328,10 @@ void device(Client const &c)
   check(pthread_mutex_destroy(&discard), "destroy discarded");
   check(unbind_pthread(), "unbind");
   if (sessions.peak() != 2 || sessions.active() || reads != 2) Bench::fail("session pool");
+  auto renewals = status(c).renewals;
+  if (!renewals || !owner_refill_us) Bench::fail("missing service refill");
+  printf("RT_IO_BUDGET PASS id=%llu owner_wait_us=%u renewals=%u\n",
+         (unsigned long long)request, owner_refill_us.load(), renewals);
   puts("RT_DEVICE PASS requests=6 peak=2 active=0 pi=15-80-10 timedout=1");
 }
 
@@ -387,6 +413,11 @@ void reader(bool high)
   if (read(alias, &data, sizeof(data)) != sizeof(data)) Bench::fail("read", errno);
   if (data >= 86400) Bench::fail("value", data);
   check(close(alias), "close");
+  if (!high) {
+    auto charged = status(Client(gate("policy"))).served_us;
+    if (!charged) Bench::fail("service attribution");
+    printf("RT_PAYER PASS priority=15 service_cpu_us=%llu\n", (unsigned long long)charged);
+  }
   printf("RT_READER PASS priority=%u seconds=%u\n", high ? 80u : 15u, data);
 }
 
@@ -423,13 +454,15 @@ void *first_worker(void *)
   check(first.lock(3, m.deadline), "budget owner");
   auto acquired = now_us();
   Kernel_budget before{}, k{};
-  auto work = now_us() + 1000;
-  while (now_us() < work) {}
-  if (!before.capture(self()) || !before.used) Bench::fail("migration baseline");
+  // The real receive and lock RPC already consume CPU. Migrate while
+  // boosted and inspect the first return, before any extra sleep or burn
+  // can deplete the remaining grant and replace the resume record.
+  if (!before.capture(self()) || !before.used || before.priority != 65)
+    Bench::fail("migration baseline", before.used);
   check(first.migrate(0, m.deadline), "migrate charged owner");
+  check_resume(moved, 0);
   if (!k.capture(self()) || k.used < before.used || k.grants != before.grants)
     Bench::fail("migration credit");
-  check_resume(moved, 0);
   // An outstanding request still donates priority while this worker owns
   // the lock. Neither the donation nor the lock may renew the CPU grant.
   auto limit = now_us() + 150000;
@@ -444,12 +477,8 @@ void *first_worker(void *)
   if (k.stops != 1 || k.used < k.grant || status(first).priority != 1)
     Bench::fail("inherited priority bypass");
   if (k.used > Owner_limit) Bench::fail("lock owner CPU overrun", k.used);
-  // The participant scheduler caps the requested priority at one. Even a
-  // correctly encoded grant from this path must leave the balance intact.
-  auto p = l4_sched_param(65, 0xb7140000u | Owner_grant);
-  p.affinity = l4_sched_cpu_set(0, 0, 1);
-  auto thread = L4::Cap<L4::Thread>(self());
-  check(l4_error(L4Re::Env::env()->scheduler()->run_thread(thread, p)), "scheduler ceiling");
+  if (schedule_v1(self(), 0, 65, 2000, Owner_grant) != -L4_EPERM)
+    Bench::fail("scheduler ceiling");
   if (!k.capture(self()) || k.grants != 1 || k.used < k.grant || k.priority != 1)
     Bench::fail("unauthorized grant");
   unsigned used = k.used;
@@ -465,6 +494,7 @@ void *first_worker(void *)
   auto restored = now_us();
   if (k.priority != 65 || k.grants != 2) Bench::fail("refill donation");
   Trace finish{};
+  Bench::sleep_until_us(now_us() + 400);
   check_resume(finish, 1);
   check(first.unlock(3, m.deadline), "release budget owner");
   chain = {m.request, m.queued_us, acquired - start, depleted - acquired,
@@ -531,7 +561,7 @@ void burn(Client const &c)
   prefault();
   Trace before{}, after{};
   Kernel_budget raw{};
-  if (!raw.capture(self()) || raw.grant != 4600) Bench::fail("initial kernel grant");
+  if (!raw.capture(self()) || raw.grant != 3000) Bench::fail("initial kernel grant");
   if (!before.capture(self())) Bench::fail("fault counter start");
   // No rtmgr calls or voluntary checkpoints. Exercise switch-out/in first,
   // then spin through multiple periods, reading only the kernel counters.
@@ -545,7 +575,7 @@ void burn(Client const &c)
   while (now_us() - start < 500000) {
     auto next = now_us() + 10000;
     while (now_us() < next) {}
-    if (!raw.capture(self()) || raw.grant != 4600) Bench::fail("kernel accounting");
+    if (!raw.capture(self()) || raw.grant != 3000) Bench::fail("kernel accounting");
     if (raw.priority == 1) {
       if (raw.used < raw.grant) Bench::fail("premature demotion");
       ++low;
@@ -559,7 +589,7 @@ void burn(Client const &c)
   if (!info.background_us || info.throttles < raw.stops || !info.renewals ||
       info.foreground_peak_us < raw.peak || !low || !raw.interrupts)
     Bench::fail("kernel budget enforcement");
-  printf("RT_KERNEL_BUDGET PASS limit_us=5000 reserve_us=400 grant_us=%u peak_us=%u "
+  printf("RT_KERNEL_BUDGET PASS limit_us=5000 reserve_us=2000 grant_us=%u peak_us=%u "
          "stops=%u irq=%u grants=%u low=%u background_us=%llu\n",
          raw.grant, raw.peak, raw.stops, raw.interrupts, raw.grants, low,
          (unsigned long long)info.background_us);

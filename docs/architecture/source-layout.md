@@ -40,13 +40,15 @@ ENTRY=rt-service ./build.sh --board virt all
 |---|---|
 | 交互配置 | `./build.sh --board virt menuconfig` |
 | 构建内核或用户态 | `./build.sh --board virt kernel` 或 `./build.sh --board virt l4re` |
-| 复用内核、检查入口依赖后打包 | `ENTRY=native-shell ./build.sh --board virt bootstrap` |
+| 增量检查内核和入口依赖后打包 | `ENTRY=native-shell ./build.sh --board virt bootstrap` |
 | 限制并行度 | `JOBS=12 ./build.sh --board virt all` 或 `make -j12 BOARD=virt O=build all` |
 | 只检查单包及依赖 | `./build.sh --board virt --pkg klog --compile-only` |
 | 重链受影响程序并打包 | `ENTRY=native-shell ./build.sh --board virt --pkg klog` |
 | 冷构建与增量回归 | `tests/host/ci_build_smoke.sh`，使用独立测试目录 |
 
-`allnoconfig` 关闭可选产品包。关闭 `PKG_NATIVE_SHELL` 后默认生成 `minimal`，仍可用 `ENTRY` 指定其他入口。内核、用户态和发布文件按板型隔离。`rt-service` 与 `control-recovery` 另用 `kernel_virt_service` 目录构建实验内核。BBB 的 `bbb-rt-gpio` 和 `bbb-rt-stress` 在 `kernel_arm_service` 启用 AM335x 单次比较定时器。四个实验入口均在各自目录发布 `fiasco`。测试版管理器与驱动通过 Make 的 `vpath` 复用源文件，目标文件保存在独立的构建目录。
+`allnoconfig` 关闭可选产品包。关闭 `PKG_NATIVE_SHELL` 后默认生成 `minimal`，仍可用 `ENTRY` 指定其他入口。内核、用户态和发布文件按板型隔离。`control-demo`、`control-shared`、`control-recovery` 与 `rt-service` 另用 `kernel_virt_service` 目录构建实验内核。BBB 的 `bbb-rt-gpio` 和 `bbb-rt-stress` 在 `kernel_arm_service` 启用 AM335x 单次比较定时器。各入口在独立目录发布 `fiasco`、`bootstrap.elf` 和 `manifest.json`。单独构建实验内核写入 `kernels/rt/fiasco`，保留已发布的镜像组合。测试版管理器与驱动通过 Make 的 `vpath` 复用源文件，目标文件保存在独立的构建目录。
+
+[发布清单](../../tools/build/manifest.py)记录板型、入口、编译器、仓库版本、两个配置摘要及镜像内各模块的 SHA-256。构建标识由清单元数据和标识字段置零时的镜像共同计算。引导程序打印该标识。打包后另存最终 ELF 摘要。重新执行 `collect` 时，如果内核、配置或镜像与清单不符，构建器拒绝发布。归档或复制时保留整个入口目录。摘要用于核对产物一致性，不提供签名认证。
 
 重复执行相同命令时，构建器核对源码、工具、环境和输出记录。设置 `TURINGOS_FAST_BUILD=0` 可强制执行完整的 Make 依赖检查。内核版本时间默认取内核提交时间，可用 `SOURCE_DATE_EPOCH` 和 `KBUILD_BUILD_VERSION` 指定时间和编号。
 

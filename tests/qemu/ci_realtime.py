@@ -4,13 +4,15 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-from artifacts import image
+from artifacts import identity, image
 
 
 def boot(entry, trace=None, *, memory="48M", timeout=7):
+    kernel = image(entry)
+    build_id = identity(kernel)["build_id"]
     command = ["qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15",
                "-m", memory, "-smp", "2", "-nic", "none", "-display", "none",
-               "-monitor", "none", "-serial", "stdio", "-no-reboot", "-kernel", image(entry)]
+               "-monitor", "none", "-serial", "stdio", "-no-reboot", "-kernel", kernel]
     if trace is not None:
         command[2] = "virt,gic-version=2"
         command.extend(["-trace", f"enable=gic_acknowledge_irq,file={trace}"])
@@ -23,6 +25,8 @@ def boot(entry, trace=None, *, memory="48M", timeout=7):
     else:
         raise RuntimeError(f"unexpected QEMU exit {result.returncode}: {result.stdout[-800:]}")
     output = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", output).replace("\r", "")
+    if re.findall(r"TURINGOS_BUILD (\w+)", output) != [build_id]:
+        raise RuntimeError("boot identity does not match the selected image")
     if re.search(r"\bFAIL\b|fatal|reply capability overwritten|unhandled .*page fault|\bpanic\b|\bERROR:", output, re.I):
         raise RuntimeError(output[-2400:])
     return output
@@ -72,6 +76,10 @@ def check_service():
     if not (request == alarm and request and irq and lock and
             lock + irq + reply <= service and queue + service <= 2000000):
         raise RuntimeError("RTC request timeline does not match the delivered IRQ")
+    charged, = result(output, r"RT_PAYER PASS priority=15 service_cpu_us=(\d+)")
+    same, wait, grants = result(output, r"RT_IO_BUDGET PASS id=(\d+) owner_wait_us=(\d+) renewals=(\d+)")
+    if same != request or not 0 < wait < lock or not grants or not charged:
+        raise RuntimeError("missing budget or attribution on the IRQ request")
     for prio in (15, 80):
         value, = result(output, rf"RT_READER PASS priority={prio} seconds=(\d+)")
         if seconds >= 86400 or value != seconds:
@@ -103,19 +111,23 @@ def check_service():
         raise RuntimeError("lost service recovery exceeded 200 ms")
     result(output, r"RT_MEMORY PASS initial=(\d+) steady=0")
     result(output, r"RT_SERVICE_MEMORY PASS initial=(\d+) steady=0")
+    result(output, "RT_NATIVE_NESTED PASS inherited=70 restored=15")
+    result(output, "RT_NATIVE PASS base=25 caller=85 ceiling=70 reply=25 expiry=25")
     rr, late = result(output, r"RT_SCHED PASS cpu=1 fifo=2 rr=(\d+) timer_late_ns=(\d+)")
     if rr < 4 or late > 40000000:
         raise RuntimeError("rotation or one-shot timer regression")
     grant, peak, stops, irqs, grants, low, background = result(
-        output, r"RT_KERNEL_BUDGET PASS limit_us=5000 reserve_us=400 grant_us=(\d+) peak_us=(\d+) "
+        output, r"RT_KERNEL_BUDGET PASS limit_us=5000 reserve_us=2000 grant_us=(\d+) peak_us=(\d+) "
                 r"stops=(\d+) irq=(\d+) grants=(\d+) low=(\d+) background_us=(\d+)")
-    if not (grant == 4600 and grant <= peak <= 5000 and 3 <= irqs <= stops <= grants
+    if not (grant == 3000 and grant <= peak <= 5000 and 3 <= irqs <= stops <= grants
             and grants <= 12 and low and background):
         raise RuntimeError("kernel CPU budget regression")
 
 
 def main():
     check = boot("rt-check")
+    result(check, "RT_ABI PASS ordinary=unsupported")
+    result(check, "RT_MLOCK PASS current=1 future=1 unmapped=denied")
     result(check, r"RT_LOCK PASS types=4 exhausted=2")
     maximum, = result(check, r"CYCLIC PASS samples=100 missed=0 overruns=0 max_ns=(\d+)")
     if maximum > 40_000_000:

@@ -49,7 +49,7 @@ BUILD_OUT=$(cd "$BUILD_OUT" && pwd -P)
 KERNEL_BUILD="$BUILD_OUT/kernel_$BUILD_KEY"
 # Keep the experimental scheduler configuration out of the standard kernel.
 experimental_kernel=0
-if [[ $BOARD == virt && ( $requested_entry == rt-service || $requested_entry == control-recovery ) ]] ||
+if [[ $BOARD == virt && ( $requested_entry == rt-service || $requested_entry == control-recovery || $requested_entry == control-demo || $requested_entry == control-shared ) ]] ||
    [[ $BOARD == bbb && ( $requested_entry == bbb-rt-gpio || $requested_entry == bbb-rt-stress ) ]]; then
     experimental_kernel=1
     KERNEL_BUILD="${KERNEL_BUILD}_service"
@@ -323,11 +323,16 @@ publish_kernel() (
     trap 'rm -rf "$temp"' EXIT
     "${CROSS_COMPILE}objcopy" -R .gnu_debuglink "$KERNEL_BUILD/fiasco" "$temp/fiasco"
     if (( experimental_kernel )); then
-        publish "$temp/fiasco" "$ARTIFACTS/$requested_entry/fiasco"
+        publish "$temp/fiasco" "$ARTIFACTS/kernels/rt/fiasco"
     else
         publish "$temp/fiasco" "$ARTIFACTS/fiasco"
     fi
 )
+
+manifest() {
+    python3 "$PROJ_ROOT/tools/build/manifest.py" "$1" "$2" "$3" "$BOARD" "$entry" "$4" \
+        "$KERNEL_BUILD/globalconfig.out" "$L4RE_BUILD/.config.all"
+}
 
 pack() (
     mkdir -p "$L4RE_BUILD/images"
@@ -347,16 +352,27 @@ pack() (
     [[ -s "$stage/${image##*/}" ]] || error "Image builder produced no ELF for $entry"
     # Keep DWARF links in the development tree only. Their CRC includes local paths.
     "${CROSS_COMPILE}objcopy" -R .gnu_debuglink "$stage/${image##*/}" "$stage/release.elf"
+    "${CROSS_COMPILE}objcopy" -R .gnu_debuglink "$KERNEL_BUILD/fiasco" "$stage/kernel"
+    manifest seal "$stage/release.elf" "$stage/manifest.json" "$stage/kernel"
     mv -f "$stage/release.elf" "$image"
+    mv -f "$stage/manifest.json" "$image.json"
     ln -s "${image##*/}" "$stage/current"
     mv -f "$stage/current" "$L4RE_BUILD/images/bootstrap.elf"
     collect
 )
-collect() {
+collect() (
     [[ -s $image ]] || error "Build the $BOARD/$entry image first: $image"
-    publish_kernel
+    local temp
+    temp=$(mktemp -d "$BUILD_OUT/.collect.XXXXXX")
+    trap 'rm -rf "$temp"' EXIT
+    "${CROSS_COMPILE}objcopy" -R .gnu_debuglink "$KERNEL_BUILD/fiasco" "$temp/kernel"
+    manifest check "$image" "$image.json" "$temp/kernel"
+    # Per-entry copies stay valid even after a different kernel is built.
+    publish "$temp/kernel" "$ARTIFACTS/$entry/fiasco"
+    if ((!experimental_kernel)); then publish "$temp/kernel" "$ARTIFACTS/fiasco"; fi
     publish "$image" "$ARTIFACTS/$entry/bootstrap.elf"
-}
+    publish "$image.json" "$ARTIFACTS/$entry/manifest.json"
+)
 case "$target" in
     cleanall)
         rm -rf "$L4RE_BUILD" "$BUILD_OUT/kernel_$BUILD_KEY" "$ARTIFACTS" "$BUILD_OUT/.last-build-$BOARD.json"
@@ -382,7 +398,7 @@ case "$target" in
                 exit 0
             fi
         fi
-        if [[ $target == all || ( $target != l4re && $compile_only == 0 && ! -s $KERNEL_BUILD/fiasco ) ]]; then build_kernel; fi
+        if [[ $target != l4re && $compile_only == 0 ]]; then build_kernel; fi
         build_product
         if [[ $target != l4re && $compile_only == 0 ]]; then pack; fi
         if [[ -n $signature ]]; then

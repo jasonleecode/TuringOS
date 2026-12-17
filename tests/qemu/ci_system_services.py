@@ -10,7 +10,7 @@ import tempfile
 import time
 
 import pexpect
-from artifacts import image
+from artifacts import identity, image
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -33,17 +33,32 @@ def prepare(work):
 
 
 def snapshot(child, cpu):
-    child.sendline("run rtstat")
-    if child.expect([rf"RT_STATUS RUNNING cpu={cpu} samples=(\d+) last_ns=(\d+) max_ns=(\d+) "
+    pattern = re.compile(rf"RT_STATUS RUNNING cpu={cpu} samples=(\d+) last_ns=(\d+) max_ns=(\d+) "
                      r"sum_ns=(\d+) age_us=(\d+) ro=1 reads=(\d+) unavailable=(\d+) "
                      r"stale_handles=(\d+) instance=(\d+) priority=(\d+) device_max_us=(\d+) "
-                     r"valid=([01]) output=([01]) recovery_us=(\d+)(?=\D)",
-                     r"run: (?:task exited|failed to start)"]):
-        raise RuntimeError(f"no live read-only RT status\n{child.before[-900:]}")
+                     r"valid=([01]) output=([01]) recovery_us=(\d+) phase=RUNNING startup=(\d+) "
+                     r"consecutive=0 peak_missing=(\d+) checks=(\d+) suppressed=(\d+)")
+    deadline = time.monotonic() + 5
+    while True:
+        child.sendline("run rtstat")
+        child.expect_exact("run: task exited with code: ")
+        # The console can split a long printf across several coloured chunks.
+        line = re.sub(r"\x1b\[[0-9;]*m", "", child.before)
+        child.expect(r"(-?\d+)")
+        if int(child.match[1]):
+            raise RuntimeError(f"rtstat failed\n{line[-900:]}")
+        child.expect_exact("turingos>")
+        match = pattern.search(line)
+        if match:
+            break
+        if (time.monotonic() >= deadline or not re.search(
+                r"RT_STATUS (?:INITIALIZING|WAIT_DEVICE|READY|RECOVERING|DEGRADED) .*valid=0 output=0", line)):
+            raise RuntimeError(f"no live read-only RT status\n{line[-900:]}")
+        time.sleep(0.06)
     (count, last, maximum, total, age, reads, missing, stale, instance, priority,
-     device_max, valid, output, recovery) = map(int, child.match.groups())
-    child.expect_exact("run: task exited with code: 0")
-    child.expect_exact("turingos>")
+     device_max, valid, output, recovery, startup, peak, checks, suppressed) = map(int, match.groups())
+    if not startup or peak >= 20 or suppressed != missing + checks or not valid:
+        raise RuntimeError("invalid readiness or missing safe output")
     if not (count and 0 < last <= maximum <= 40_000_000 and maximum <= total
             and age <= 150_000):
         raise RuntimeError("invalid RT measurement")
@@ -71,12 +86,15 @@ def boot(work, disk, kernel, cpu, second=False):
     display = ["-device", "ramfb", "-fw_cfg", "name=opt/org.l4re/fb_res,string=800x600",
                "-device", "virtio-keyboard-device,bus=virtio-mmio-bus.3",
                "-device", "virtio-tablet-device,bus=virtio-mmio-bus.4"] if control else []
+    slow = work / "slow"
+    slow.write_text("#!/bin/sh\nsleep 3\nexec /bin/cat\n")
+    slow.chmod(0o700)
     child = pexpect.spawn("qemu-system-arm", [
         "-M", "virt", "-cpu", "cortex-a15", "-smp", "2", "-m", "64M" if control else "48M",
         "-display", "none", "-monitor", "none", "-serial", "stdio", "-kernel", kernel,
         "-drive", f"if=none,id=d,file={disk},format=raw",
         "-device", "virtio-blk-device,drive=d,bus=virtio-mmio-bus.1",
-        "-netdev", "user,id=n,guestfwd=tcp:10.0.2.100:9000-cmd:/bin/cat",
+        "-netdev", f"user,id=n,guestfwd=tcp:10.0.2.100:9000-cmd:/bin/cat,guestfwd=tcp:10.0.2.100:9001-cmd:{slow}",
         "-device", "virtio-net-device,netdev=n,bus=virtio-mmio-bus.0",
         *display,
     ], encoding="utf-8", codec_errors="replace", timeout=30)
@@ -91,6 +109,7 @@ def boot(work, disk, kernel, cpu, second=False):
     with (work / "serial.log").open("a") as log:
         child.logfile_read = log
         try:
+            child.expect_exact("TURINGOS_BUILD " + identity(kernel)["build_id"])
             child.expect_exact("login:")
             child.sendline("root")
             child.expect_exact("Password:")
@@ -109,6 +128,9 @@ def boot(work, disk, kernel, cpu, second=False):
                     interval("reboot", start, snapshot(child, cpu), 1)
                 return
             if control:
+                command("run rtstat --orphan", "RT_DEVFS exit without close", "run: task exited with code: 0")
+                command("run rtstat --device", r"RT_DEVFS PASS c100=2[45]\d\d instance=\d+ skipped=[1-9]\d* "
+                        r"timeout=1 readers=2", "run: task exited with code: 0")
                 time.sleep(1.2)
                 idle = snapshot(child, cpu)
                 interval("idle", start, idle, 10)
@@ -122,6 +144,9 @@ def boot(work, disk, kernel, cpu, second=False):
                 loaded = snapshot(child, cpu)
                 interval("desktop", loaded_before_desktop, loaded, 10)
             command("temp", r"[0-9]+\.[0-9]+ °C")
+            if control:
+                child.sendline("run rtstat --watch &")
+                child.expect_exact("RT_DEVFS waiting for replacement")
             for _ in range(2 if control else 1):
                 requested = time.monotonic_ns()
                 child.sendline("svc restart temp0")
@@ -147,8 +172,16 @@ def boot(work, disk, kernel, cpu, second=False):
             command("echo two >>/tmp/first", r"op_release: freed handle for '/first'")
             command("cat </tmp/first|cat", r"\| pipe one", r"\| two")
             command("cat /ext4/large.txt | cat >/ext4/copy.txt", r"op_release: freed handle for '/copy.txt'")
+            child.sendline("run netcat 10.0.2.100 9001 slow &")
+            child.expect_exact("netcat: sent 4 bytes to 10.0.2.100:9001")
+            t = time.monotonic()
             command("ifconfig | cat", r"\| vn0: flags=")
             command("netcat 10.0.2.100 9000 probe", r"netcat: recv 5 bytes: probe")
+            elapsed = time.monotonic() - t
+            if elapsed >= 2:
+                raise RuntimeError(f"slow peer blocked fast path for {elapsed:.3f}s")
+            child.expect_exact("netcat: recv 4 bytes: slow")
+            print(f"PASS netd concurrent control + echo in {elapsed:.3f}s with 3s peer")
             child.sendline("exectest --pipe-bench")
             child.expect(r"PIPE PASS bytes=65536 Bps=(\d+) max_ns=(\d+) cpu_us=(-?\d+)")
             rate, worst, client_cpu_us = map(int, child.match.groups())
@@ -200,6 +233,8 @@ def main():
         boot(work, disk, kernel, cpu, second=True)
         result = subprocess.run(["debugfs", "-R", "cat /copy.txt", disk], check=True, capture_output=True)
         assert hashlib.sha256(result.stdout).digest() == hashlib.sha256((work / "large.txt").read_bytes()).digest()
+        if cpu is not None and "RT_DEVFS PASS stale=1" not in (work / "serial.log").read_text():
+            raise RuntimeError("open file description did not reject a new device instance")
         if re.search(r"unhandled .*page fault|FATAL: Fatal signal|\[benchmark\] FAIL|lua error:|"
                      r"Out of memory requesting|pipeline launch or redirection failed|RTMGR FAIL",
                      (work / "serial.log").read_text()):

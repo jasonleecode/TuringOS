@@ -1,0 +1,282 @@
+diff --git a/l4sys/include/scheduler b/l4sys/include/scheduler
+--- a/l4sys/include/scheduler
++++ b/l4sys/include/scheduler
+@@ -17,6 +17,16 @@
+ #include <l4/sys/capability>
+ #include <l4/sys/cxx/ipc_iface>
+ 
++// TuringOS fixed-priority scheduling class, wire version 1 (class -3).
++// Affinity, class and length form the standard extensible scheduler header.
++// grant_us=0 preserves credit, clear=1 explicitly drops a completed grant.
++// inherit_ceiling=0 disables IPC inheritance for this receiver.
++struct l4_sched_rt_v1_t
++{
++  l4_sched_cpu_set_t affinity;
++  l4_mword_t sched_class;
++  l4_umword_t length, priority, quantum_us, grant_us, clear, inherit_ceiling;
++};
+ namespace L4 {
+ 
+ /**
+@@ -154,6 +164,8 @@
+   bool is_online(l4_umword_t cpu, l4_utcb_t *utcb = l4_utcb()) const noexcept
+   { return l4_scheduler_is_online_u(cap(), cpu, utcb); }
+ 
+-  typedef L4::Typeid::Rpcs_sys<info_t, run_thread_t, idle_time_t> Rpcs;
++  L4_INLINE_RPC_OP(3, l4_msgtag_t, run_rt,
++                   (Ipc::Cap<Thread> thread, l4_sched_rt_v1_t const &sp));
++  typedef L4::Typeid::Rpcs_sys<info_t, run_thread_t, idle_time_t, run_rt_t> Rpcs;
+ };
+ }
+diff --git a/libkproxy/include/scheduler_svr b/libkproxy/include/scheduler_svr
+--- a/libkproxy/include/scheduler_svr
++++ b/libkproxy/include/scheduler_svr
+@@ -61,6 +61,11 @@
+     return this_svr()->idle_time(cpus, us);
+   }
+ 
++  // Older proxy implementations have no authority to issue grants.
++  l4_ret_t op_run_rt(L4::Scheduler::Rights, L4::Ipc::Snd_fpage,
++                     l4_sched_rt_v1_t const &)
++  { return -L4_ENOSYS; }
++
+   l4_ret_t op_run_thread(L4::Scheduler::Rights, L4::Ipc::Snd_fpage thread,
+                          l4_sched_param_t const &sp)
+   {
+diff --git a/moe/server/src/sched_proxy.cc b/moe/server/src/sched_proxy.cc
+--- a/moe/server/src/sched_proxy.cc
++++ b/moe/server/src/sched_proxy.cc
+@@ -168,6 +168,24 @@
+ }
+ 
+ 
++l4_ret_t
++Sched_proxy::op_run_rt(L4::Scheduler::Rights, L4::Ipc::Snd_fpage fp,
++                       l4_sched_rt_v1_t const &sp)
++{
++  if (!(kernel_sched_classes & (1UL << 3))) return -L4_ENOSYS;
++  auto t = received_thread(fp);
++  if (!t.is_valid() || sp.sched_class != -3 || sp.length != sizeof(sp))
++    return -L4_EINVAL;
++  // Only trusted RT domains have this ceiling. Never clamp a budget request.
++  if (_prio_limit < 80 || sp.priority > _prio_limit
++      || sp.inherit_ceiling > _prio_limit || _prio_offset)
++    return -L4_EPERM;
++  auto s = sp;
++  s.affinity = _cpus & sp.affinity;
++  if (!s.affinity.map) return -L4_EINVAL;
++  return l4_error(L4Re::Env::env()->scheduler()->run_rt(t, s));
++}
++
+ int
+ Sched_proxy::run_thread(L4::Cap<L4::Thread> thread, l4_sched_param_t const &sp)
+ {
+diff --git a/moe/server/src/sched_proxy.h b/moe/server/src/sched_proxy.h
+--- a/moe/server/src/sched_proxy.h
++++ b/moe/server/src/sched_proxy.h
+@@ -58,6 +58,9 @@
+   int info(l4_umword_t *cpu_max, l4_sched_cpu_set_t *cpus,
+            l4_umword_t *sched_classes);
+ 
++  l4_ret_t op_run_rt(L4::Scheduler::Rights, L4::Ipc::Snd_fpage,
++                     l4_sched_rt_v1_t const &);
++
+   int run_thread(L4::Cap<L4::Thread> thread, l4_sched_param_t const &sp);
+ 
+   int idle_time(l4_sched_cpu_set_t const &cpus, l4_kernel_clock_t &us);
+diff --git a/libc_backends/lib/l4re_file/mmap.cc b/libc_backends/lib/l4re_file/mmap.cc
+--- a/libc_backends/lib/l4re_file/mmap.cc
++++ b/libc_backends/lib/l4re_file/mmap.cc
+@@ -25,6 +25,8 @@
+     POST();                  \
+   }
+ 
++static bool lock_future;
++
+ extern "C" void *mmap2(void *addr, size_t length, int prot, int flags,
+                        int fd, off_t pgoffset) noexcept;
+ void *mmap2(void *addr, size_t length, int prot, int flags,
+@@ -38,6 +40,13 @@
+       return MAP_FAILED;
+     }
+ 
++  if (prot != PROT_NONE && __atomic_load_n(&lock_future, __ATOMIC_ACQUIRE)
++      && mlock(resptr, length)) {
++    int e = errno;
++    munmap(resptr, length);
++    errno = e;
++    return MAP_FAILED;
++  }
+   return resptr;
+ }
+ 
+@@ -67,6 +76,12 @@
+              int flags, ...)
+ noexcept(noexcept(mremap(old_addr, old_size, new_size, flags)))
+ {
++  // Relocation invalidates eagerly populated translations. Refuse before
++  // moving the mapping while MCL_FUTURE is active.
++  if (__atomic_load_n(&lock_future, __ATOMIC_ACQUIRE)) {
++    errno = EOPNOTSUPP;
++    return MAP_FAILED;
++  }
+   void *resptr;
+   if (flags & MREMAP_FIXED)
+     {
+@@ -109,74 +124,102 @@
+ }
+ #endif
+ 
+-int mlock2([[maybe_unused]] const void *__addr, [[maybe_unused]] size_t len,
+-           [[maybe_unused]] unsigned int flags)
++namespace {
++// The local Moe RAM allocator has no eviction or swap. Resolve the real page
++// mappings through ITAS, including writable COW, without user loads from
++// arbitrary addresses. An external pager can still revoke its own mappings.
++using Rm = L4Re::Rm;
++int lock_error(int e) { errno = e; return -1; }
++
++int populate(l4_addr_t first, l4_addr_t last, unsigned flags)
++{
++  using F = Rm::F;
++  if (flags & F::Kernel) return 0;
++  if ((flags & (unsigned(F::Reserved) | unsigned(F::In_area))) || !(flags & F::Rights_mask))
++    return lock_error(ENOMEM);
++  if (flags & F::Caching_mask) return lock_error(EOPNOTSUPP);
++  auto rm = L4Re::Env::env()->rm();
++  unsigned access = (flags & F::W ? 2 : 0) | (flags & F::X ? 4 : 0);
++  for (auto page = l4_trunc_page(first); ; page += L4_PAGESIZE)
++    {
++      L4::Ipc::Snd_fpage fp;
++      if (l4_error(rm->page_fault(page | access, -3UL,
++                   L4::Ipc::Rcv_fpage::mem(0, L4_WHOLE_ADDRESS_SPACE), fp)))
++        return lock_error(ENOMEM);
++      if (page == l4_trunc_page(last)) break;
++    }
++  return 0;
++}
++
++int lock_range(void const *addr, size_t len, bool load)
++{
++  if (!len) return 0;
++  l4_addr_t at = reinterpret_cast<l4_addr_t>(addr);
++  if (len - 1 > ~at) return lock_error(EINVAL);
++  auto last = at + len - 1;
++  for (;;) {
++    auto base = at;
++    unsigned long bytes = 1;
++    Rm::Offset off;
++    Rm::Flags f{};
++    L4::Cap<L4Re::Dataspace> ds;
++    if (L4Re::Env::env()->rm()->find(&base, &bytes, &off, &f, &ds) < 0
++        || !bytes || base > at || bytes - 1 > ~base || base + bytes - 1 < at
++        || (f.raw & (unsigned(Rm::F::Reserved) | unsigned(Rm::F::In_area)))) return lock_error(ENOMEM);
++    auto end = base + bytes - 1;
++    if (load && populate(at, end < last ? end : last, f.raw)) return -1;
++    if (end >= last) return 0;
++    at = end + 1;
++  }
++}
++}
++
++int mlock2(const void *__addr, size_t len, unsigned int flags)
+ noexcept(noexcept(mlock2(__addr, len, flags)))
+ {
+-  /* Implementation:
+-   * - Search for all regions between __addr and __addr+len
+-   *   - for each region:
+-   *     - page it in if flags != MLOCK_ONFAULT
+-   *     - tag range in dataspace that it is locked now
+-   *       - for that, add API to dataspace to lock+unlock pages
+-   *         (consider that dataspaces can be used from multiple tasks and
+-   *         that locking is a individual task-decision that needs to be
+-   *         considered for munlock, use a counter per page?)
+-   */
+-
+-  errno = ENOSYS;
+-  return -1;
++  if (flags) return lock_error(EINVAL);
++  return lock_range(__addr, len, true);
+ }
+ 
+ int mlock(const void *__addr, size_t __len)
+ noexcept(noexcept(mlock(__addr, __len)))
+-{
+-  return mlock2(__addr, __len, 0);
+-}
+-
+-int munlock([[maybe_unused]] const void *addr, [[maybe_unused]] size_t len)
++{ return mlock2(__addr, __len, 0); }
++
++int munlock(const void *addr, size_t len)
+ noexcept(noexcept(munlock(addr, len)))
+-{
+-  /* Implementation:
+-   * - Search for all regions between __addr and __addr+len
+-   *   - for each region:
+-   *     - unlock range in dataspace
+-   *       - for that, add API to dataspace to lock+unlock pages
+-   */
+-  errno = ENOSYS;
+-  return -1;
+-}
+-
+-int mlockall([[maybe_unused]] int flags)
++{ return lock_range(addr, len, false); }
++
++int mlockall(int flags)
+ noexcept(noexcept(mlockall(flags)))
+ {
+-  /* Implementation:
+-   * - Search for all regions
+-   *   - For reach region
+-   *     if flags | MCL_CURRENT:
+-   *       go to dataspace and lock range
+-   *     if flags | MCL_FUTURE:
+-   *       go to rm and tell it to map all future pages with lock-flag
+-   *       (API extension here!)
+-   *     if flags | MCL_ONFAULT:
+-   *       see manpage...
+-   */
+-
+-  errno = ENOSYS;
+-  return -1;
++  if (!flags || (flags & ~(MCL_CURRENT | MCL_FUTURE))) return lock_error(EINVAL);
++  if (flags & MCL_CURRENT) {
++    l4_addr_t cursor = 0;
++    Rm::Region const *regions;
++    for (;;) {
++      auto n = L4Re::Env::env()->rm()->get_regions(cursor, &regions);
++      if (n < 0) return lock_error(EIO);
++      if (!n) break;
++      // The response lives in the UTCB and populate uses the same UTCB.
++      Rm::Region r = regions[0];
++      if (r.end < cursor || r.end < r.start) return lock_error(EINVAL);
++      auto f = unsigned(r.flags);
++      if (!(f & (Rm::F::Kernel | Rm::F::Reserved)) && (f & Rm::F::Rights_mask)
++          && populate(r.start, r.end, f)) return -1;
++      if (!~r.end) break;
++      cursor = r.end + 1;
++    }
++  }
++  __atomic_store_n(&lock_future, bool(flags & MCL_FUTURE), __ATOMIC_RELEASE);
++  return 0;
+ }
+ 
+ int munlockall(void)
+ noexcept(noexcept(munlockall()))
+ {
+-  /* Implementation:
+-   * - Search for all regions
+-   *   - For each region
+-   *     go to dataspace and unlock range
+-   *     go to rm to remove unlock flag for mappings
+-   */
+-  errno = ENOSYS;
+-  return -1;
++  // Removing the eager-map policy does not evict any live mapping.
++  __atomic_store_n(&lock_future, false, __ATOMIC_RELEASE);
++  return 0;
+ }
+ 
+ // Musl syscall wrappers

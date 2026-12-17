@@ -6,12 +6,17 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/build"))
+import manifest
 
 from rt_response import analyze
 
 COUNT = 1000
 PERIOD_NS = 10_000_000
 DEADLINE_NS = 2_000_000
+INPUT_NS = OUTPUT_NS = 100_000  # Board::Deadline lab allocations
 
 
 def verify(rows, uncertainty):
@@ -84,7 +89,8 @@ def trace(log, worst_event, profile):
     maxima = [0, 0, 0]
     for expected, values in enumerate(samples, 1):
         seq, *parts = map(int, values)
-        if seq != expected or not 0 < sum(parts) <= DEADLINE_NS:
+        if (seq != expected or not 0 < sum(parts) <= DEADLINE_NS - INPUT_NS
+                or sum(parts[:2]) >= DEADLINE_NS - INPUT_NS - OUTPUT_NS):
             raise ValueError(f"invalid dispatch trace at {expected}")
         maxima = list(map(max, maxima, parts))
         if seq == worst_event:
@@ -99,39 +105,53 @@ def main():
     p.add_argument("--serial", type=Path, required=True)
     p.add_argument("--image", type=Path, required=True)
     p.add_argument("--board-id", required=True)
-    p.add_argument("--profile", choices=("baseline", "stress"),
+    p.add_argument("--profile", required=True, choices=("baseline", "stress"),
                    help="require complete kernel, budget, driver and per-edge evidence")
     p.add_argument("--model", type=Path, help="also check a board-specific response-time model")
     p.add_argument("--uncertainty-ns", type=int, required=True)
     args = p.parse_args()
     if not args.board_id.strip():
         p.error("missing board ID")
-    log = args.serial.read_text(errors="replace")
-    if (len(re.findall(r"RT_LOOP PASS source=irq samples=1000\b", log)) != 1
-            or "GPIO READY input=12 output=13" not in log
-            or re.search(r"\bFAIL\b|fatal|unhandled .*page fault|\bpanic\b|\bERROR:", log, re.I)):
-        p.error("missing or failed GPIO run")
-    with args.capture.open(newline="") as source:
-        rows = csv.reader(source)
-        if next(rows, None) != ["timestamp_ns", "channel", "level"]:
-            p.error("expected timestamp_ns,channel,level")
-        try:
-            result = verify(rows, args.uncertainty_ns)
-        except ValueError as error:
-            p.error(str(error))
-    # Preserve pre-instrumentation captures, but never downgrade an instrumented run.
+    serial = args.serial.read_bytes()
+    log = serial.decode(errors="replace")
     image = args.image.read_bytes()
-    if args.profile or "BBB_" in log or b"BBB_EDGE " in image:
-        try:
-            expected = "stress" if b"BBB_LAB PASS" in image else "baseline"
-            if args.profile and expected != args.profile:
-                p.error("image and required profile disagree")
-            result["trace"] = trace(log, result["worst_event"], expected)
-        except ValueError as error:
-            p.error(str(error))
-    result["board"] = args.board_id
-    for path in ("image", "capture", "serial"):
-        result[path + "_sha256"] = hashlib.sha256(getattr(args, path).read_bytes()).hexdigest()
+    capture = args.capture.read_bytes()
+    try:
+        entry = "bbb-rt-stress" if args.profile == "stress" else "bbb-rt-gpio"
+        meta = manifest.verify(image, args.image.with_name("manifest.json"), "bbb", entry)
+        modules = {m["name"] for m in meta["modules"]}
+        if (not {"rt-loop", entry + ".cfg", "bbb-rt-gpio.io"} <= modules
+                or ("bbb-lab" in modules) != (args.profile == "stress")
+                or b"BBB_EDGE " not in image or b"BBB_BUDGET " not in image
+                or (b"BBB_LAB PASS" in image) != (args.profile == "stress")):
+            raise ValueError("image and required profile disagree")
+        if (log.count("TURINGOS_BUILD ") != 1 or
+                re.findall(r"TURINGOS_BUILD (\w+)", log) != [meta["build_id"]]):
+            raise ValueError("missing or mismatched serial build ID")
+        # The acquisition program copies the boot nonce into the first CSV
+        # record at GPIO READY. Reject a cross-run mix even on an identical ELF.
+        nonce = re.findall(r"BBB_RUN ([1-9][0-9]*)\b", log)
+        if len(nonce) != 1 or log.count("BBB_RUN ") != 1:
+            raise ValueError("missing or duplicate run ID")
+        if (len(re.findall(r"RT_LOOP PASS source=irq samples=1000\b", log)) != 1
+                or log.count("GPIO READY input=12 output=13") != 1
+                or re.search(r"\bFAIL\b|fatal|unhandled .*page fault|\bpanic\b|\bERROR:", log, re.I)):
+            raise ValueError("missing or failed GPIO run")
+        if not (log.index("TURINGOS_BUILD ") < log.index("BBB_RUN ") < log.index("GPIO READY")
+                < log.index("RT_LOOP PASS source=irq")):
+            raise ValueError("invalid boot and acquisition order")
+        rows = csv.reader(capture.decode().splitlines())
+        if next(rows, None) != ["BBB_RUN", nonce[0], args.board_id, meta["build_id"]]:
+            raise ValueError("wrong run, board or build in capture header")
+        if next(rows, None) != ["timestamp_ns", "channel", "level"]:
+            raise ValueError("expected timestamp_ns,channel,level")
+        result = verify(rows, args.uncertainty_ns)
+        result["trace"] = trace(log, result["worst_event"], args.profile)
+    except (ValueError, TypeError, IndexError, OSError, KeyError, csv.Error) as error:
+        p.error(str(error))
+    result.update(board=args.board_id, run_id=nonce[0], build_id=meta["build_id"],
+                  image_sha256=meta["image_sha256"], capture_sha256=manifest.digest(capture),
+                  serial_sha256=manifest.digest(serial))
     result["observed_upper_ns"] = result["max_ns"] + result["uncertainty_ns"]
     result["observed_margin_ns"] = DEADLINE_NS - result["observed_upper_ns"]
     if args.model:

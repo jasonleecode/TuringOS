@@ -12,7 +12,21 @@ def prepare_submodules(root, names=("l4re", "l4mk")):
     # Keep the parent checkout reproducible while these changes are pending
     # upstream. Never reset a submodule or overwrite local edits.
     for name in names:
-        apply_patch(root, name, name)
+        extension = root / "patches" / (name + "-rt-v1.patch")
+        if extension.exists() and subprocess.run(
+                ["git", "-C", root/name, "apply", "--reverse", "--check", extension],
+                stderr=subprocess.DEVNULL).returncode == 0:
+            # The extension modifies some hunks of the base. Still verify
+            # the untouched base files on every invocation.
+            excludes = ["--exclude=" + line[6:] for line in extension.read_text().splitlines()
+                        if line.startswith("+++ b/")]
+            subprocess.run(["git", "-C", root/name, "apply", "--reverse", "--check",
+                            *excludes, root/"patches"/(name+".patch")], check=True)
+        else:
+            apply_patch(root, name, name)
+            if extension.exists():
+                subprocess.run(["git", "-C", root/name, "apply", "--check", extension], check=True)
+                subprocess.run(["git", "-C", root/name, "apply", extension], check=True)
         if name == "kernel":
             apply_patch(root, name, "kernel-am33xx")
         if name == "l4mk":

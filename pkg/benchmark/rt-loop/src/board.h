@@ -1,5 +1,7 @@
 #pragma once
 #include "../../bench_runtime.h"
+#include "deadline.h"
+#include <l4/turingos/rt_sched.h>
 #include <l4/turingos/bbb_time.h>
 #include <l4/turingos/rt_trace.h>
 
@@ -15,27 +17,26 @@ inline void budget_probe(unsigned cpu)
 {
   // Before arming GPIO, exercise an actual CPU-time expiry on this thread.
   auto thread = pthread_l4_cap(pthread_self());
-  auto p = l4_sched_param(80, 0xb7140000u | 500);
-  p.affinity = l4_sched_cpu_set(cpu, 0, 1);
-  if (l4_error(L4Re::Env::env()->scheduler()->run_thread(L4::Cap<L4::Thread>(thread), p)))
+  if (Rt::schedule_v1(thread, cpu, 80, 2000, 500))
     Bench::fail("BBB grant");
   auto start = Bench::now_ns();
   while (Bench::now_ns() - start < 3000000) {}
   Rt::Kernel_budget b{};
   if (!b.capture(thread) || b.grant != 500 || b.priority != 1 || !b.interrupts
       || b.used < b.grant || b.used > 1000) Bench::fail("BBB expiry", b.used);
-  Bench::schedule(pthread_self(), 80, cpu);
+  if (Rt::schedule_v1(thread, cpu, 80, 2000, 0, true)) Bench::fail("BBB clear");
   printf("BBB_BUDGET grant_us=500 used_us=%u irq=%u\n", b.used, b.interrupts);
 }
 
 // Keep every sample in eagerly mapped memory until GPIO is released. Query
-// the dispatch timestamp after the pin write so tracing cannot delay the edge.
+// the dispatch timestamp before IPC so late dispatch consumes the same budget.
 struct Sample { unsigned delivery, control, output; };
 inline Sample samples[1000];
 
 struct Run {
   L4::Cap<void> health;
   uint64_t last = 0;
+  Deadline deadline;
   unsigned initial = 0;
   bool report(unsigned seq)
   {
@@ -49,9 +50,9 @@ struct Run {
   }
   bool record(unsigned seq, uint64_t wake, uint64_t reply, uint64_t finish)
   {
-    auto irq = Bbb::read(Bbb::Gpio_dispatch_ns);
+    auto irq = deadline.dispatch;
     if (irq <= last || irq > wake || wake > reply || reply > finish
-        || finish - irq > 2000000) return false;
+        || finish - irq > Deadline::End_ns - Deadline::Input_ns) return false;
     samples[seq-1] = {unsigned(wake-irq), unsigned(reply-wake), unsigned(finish-reply)};
     last = irq;
     return (seq != 1 && seq % 32 && seq != 1000) || report(seq);

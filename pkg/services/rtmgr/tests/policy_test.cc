@@ -2,6 +2,7 @@
 #include "../../../turingos-interfaces/include/rt_resource.h"
 #include "../../../turingos-interfaces/include/rt_sensor.h"
 #include <cassert>
+#include <initializer_list>
 
 using namespace Rt;
 
@@ -140,11 +141,11 @@ static void kernel_budget()
   b.reserve = 5000;
   assert(!b.valid(2000));
   b.reserve = 400;
-  assert(b.valid(2000) && !b.valid(25501) && !b.valid(1999));
+  assert(b.valid(2000) && !b.valid(1000001) && b.valid(1999));
   b.start(1, 100);
-  assert(b.refill && b.quantum_arg(2000) == (0xb7140000u | 4600));
+  assert(b.refill && b.grant_us() == 4600);
   b.granted(5);
-  assert(!b.refill && b.quantum_arg(2000) == 0xb7140000u);
+  assert(!b.refill && b.grant_us() == 0);
   assert(p.next_event(1000) == 50005 && !b.sample(6, 101));
   assert(!p.begin(1, 10, 500000));
   assert(b.observe(5010, 5000, 4680, 1, 4680, 4680));
@@ -473,8 +474,76 @@ static void resources()
   assert(r.peak() == 2);
 }
 
+static void supervised_dependencies()
+{
+  auto p = group();
+  auto &s = p.actor[1];
+  s.supervised = true;
+  s.active = false;
+  s.pool = p.actor[3].pool = 1;
+  s.budget.mode = Budget::Kernel;
+  s.budget.limit = 5000;
+  s.budget.reserve = 500;
+  s.budget.period = 20000;
+  assert(!s.activate(0));
+  assert(!p.lock(1, 0, 1, 100));
+  assert(p.submit(2, 9, 2, 100) == EINPROGRESS);
+  p.accept(1, 2);
+  assert(p.submit(1, 10, 3, 100) == EINPROGRESS);
+  p.accept(0, 1);
+  assert(p.lock(4, 0, 4, 100) == EINPROGRESS);
+  s.served_us = s.budget.delegated = s.budget.spent = 1000;
+  unsigned reset = 0, poisoned = 0;
+  p.abandon(1, 5, [](unsigned, Time) { assert(false); return false; },
+            [&](unsigned id, int err) {
+              if (id == 2 && err == ECONNRESET) ++reset;
+              else if (id == 4 && err == ENOTRECOVERABLE) ++poisoned;
+              else assert(false);
+            }, true);
+  assert(reset == 1 && poisoned == 1 && !p.busy(1));
+  assert(!s.activate(0) && s.generation == 2 && s.pool == 1);
+  assert(!s.served_us && !s.budget.delegated && !s.budget.spent && s.budget.limit == 5000);
+  unsigned old;
+  assert(p.complete(0, old) == ETIMEDOUT);
+  assert(p.lock(1, 0, 6, 100) == ENOTRECOVERABLE);
+}
+
+static void chain_admission()
+{
+  auto p = group();
+  auto &server = p.actor[0];
+  auto &payer = p.actor[1];
+  server.wcet = 400;
+  server.blocking = 100;
+  for (auto i : {0u, 1u}) {
+    auto &b = p.actor[i].budget;
+    b.mode = Budget::Kernel;
+    b.period = 10000;
+    b.limit = 1000;
+    b.reserve = 100;
+    b.granted(10);
+  }
+  assert(p.submit(1, 1, 100, 599) == EAGAIN);
+  server.budget.spent = 501;
+  assert(p.submit(1, 1, 100, 600) == EAGAIN);
+  server.budget.spent = 500;
+  assert(p.submit(1, 1, 100, 600) == EINPROGRESS);
+  assert(p.best_sender(0, 201) == None && p.best_sender(0, 200) == 1);
+  p.accept(0, 1);
+  server.budget.foreground = 450;
+  unsigned to;
+  assert(!p.complete(0, to) && to == 1 && payer.served_us == 450);
+  assert(payer.budget.delegated == 450);
+  payer.budget.spent = 51;
+  assert(p.submit(1, 1, 200, 800) == EAGAIN);
+  payer.budget.granted(10010);
+  assert(payer.budget.delegated == 0 && payer.budget.spent == 0);
+}
+
 int main()
 {
+  supervised_dependencies();
+  chain_admission();
   departure();
   admission();
   restart();

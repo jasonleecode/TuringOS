@@ -9,8 +9,12 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/build"))
+from manifest import verify as check_manifest
+
 DRIVER = ROOT / "pkg/drivers/bbb-lab"
 
 
@@ -37,6 +41,7 @@ def verify(out, pru):
         raise ValueError("incorrect kernel selection")
     for name in ("bbb-native-shell", "bbb-rt-gpio", "bbb-rt-stress"):
         elf = (board / name / "bootstrap.elf").read_bytes()
+        check_manifest(elf, board/name/"manifest.json", "bbb", name, (board/name/"fiasco").read_bytes())
         rt, lab = name != "bbb-native-shell", name == "bbb-rt-stress"
         if elf[:6] != b"\x7fELF\1\1" or struct.unpack_from("<H", elf, 18)[0] != 40:
             raise ValueError(f"{name} is not ELF32 ARM")

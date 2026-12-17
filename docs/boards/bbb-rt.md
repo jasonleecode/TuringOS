@@ -56,6 +56,15 @@ python3 tests/hardware/check_bbb_images.py
 
 ## 验收记录
 
+采集前保留入口目录中的 `manifest.json` 和 `bootstrap.elf`。引导时记录 `TURINGOS_BUILD` 后的 64 位十六进制标识。见到 `GPIO READY` 时，将同一次启动打印的 `BBB_RUN` 数值、板卡编号和构建标识写入采集文件。运行号取自启动后的纳秒时钟，仅用于防止误配，可能在不同启动间重复。CSV 前两行如下。
+
+```csv
+BBB_RUN,<运行号>,<板卡编号>,<构建标识>
+timestamp_ns,channel,level
+```
+
+GPIO 输出先按内核分发时间检查本次截止时间。实验暂给引脚到分发和最终检查到输出各留 100 µs，超过窗口立即停止并执行拉低和释放操作。验证时要单独测量两段延迟以及抢占对检查到写入间隔的影响。
+
 采集到完整的串口日志后，分别在基线和压力实验的数据目录运行[采集检查器](../../tests/hardware/check_gpio.py)。下面的路径假定在项目根目录操作，两个实验各自保留 `edges.csv` 和 `serial.log`。
 
 ```sh

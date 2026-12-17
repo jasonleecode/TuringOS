@@ -27,17 +27,36 @@ class Sensor {
   Rt::Client client{L4Re::Env::env()->get_cap<void>("rt_sensor").cap()};
   unsigned token = 0;
   Clock unavailable_since = 0;
+  bool reconnect = false;
+
+  void stale(int rc, Rt_status::Sample &s)
+  {
+    if (rc != ESTALE) return;
+    if (token) ++s.stale_handles;
+    token = 0;
+    reconnect = true;
+  }
 
   unsigned read(Clock until, Rt_status::Sample &s)
   {
+    if (reconnect) {
+      int rc = client.rejoin(pthread_l4_cap(pthread_self()), until);
+      if (!rc) {
+        reconnect = false;
+        printf("RT_MANAGER input epoch=%u\n", client.instance() >> 10);
+      }
+      return 0;
+    }
     unsigned value = 0;
     if (!token) {
-      if (client.send(Rt::command(Rt::Io::Open), value, until)
-          || !value || value > 0xffffff || !(value >> 12)) return 0;
+      int rc = client.send(Rt::command(Rt::Io::Open), value, until);
+      if (rc) { stale(rc, s); return 0; }
+      if (!value || value > 0xffffff || !(value >> 12)) return 0;
       token = value;
     }
     int rc = client.send(Rt::command(Rt::Io::Read, token), value, until);
     if (rc) {
+      stale(rc, s);
 #ifdef TURINGOS_TEST_RECOVERY
       if (rc == ETIMEDOUT || rc == ECONNRESET)
         printf("RT_READ_LOST instance=%u rc=%d at_us=%llu\n", token >> 12, rc,
@@ -117,7 +136,8 @@ int controller(l4_cap_idx_t gate, unsigned count)
 #ifdef TURINGOS_TEST_RECOVERY
   Recovery::origin(__builtin_frame_address(0));
 #endif
-  prepare(81, count == 0);
+  auto cpu = prepare(81, count == 0);
+  auto self = pthread_l4_cap(pthread_self());
   auto u = l4_utcb();
   if (l4_error(l4_rcv_ep_bind_thread(gate, pthread_l4_cap(pthread_self()), 4)))
     Bench::fail("controller gate");
@@ -125,6 +145,10 @@ int controller(l4_cap_idx_t gate, unsigned count)
   unsigned initial = 0;
 #endif
   for (unsigned seq = 0; ; ++seq) {
+    // Dedicated, trusted controller. Arm before blocking, once per
+    // request. No scheduling RPC is needed between delivery and reply.
+    if ((!count || count == Gpio_samples) && Rt::schedule_v1(self, cpu, 45, 2000, 4000, false, 80))
+      Bench::fail("controller grant");
     l4_umword_t label;
     auto t = l4_timeout_from_us(seq <= 1 ? 15000000 : 2000000);
     auto tag = l4_ipc_wait(u, &label, l4_timeout(t, t));
@@ -137,11 +161,19 @@ int controller(l4_cap_idx_t gate, unsigned count)
     if (!count && sample && (sample < 2450 || sample > 2550)) Bench::fail("sensor payload");
     for (unsigned i = count ? 1 : 2; i < Payload; ++i)
       if (mr[i] != (seq ^ i)) Bench::fail("payload");
+    if ((!count || count == Gpio_samples) && !seq) {
+      Rt::Kernel_budget k{};
+      if (!k.capture(self) || k.priority != 80 || k.grant != 4000)
+        Bench::fail("native priority inheritance", k.priority);
+      printf("RT_NATIVE receiver=45 inherited=%u grant=%u\n", k.priority, k.grant);
+      mr[0] = seq;
+    }
     mr[1] = sample ? seq & 1 : 0;
     if (l4_msgtag_has_error(l4_ipc_reply(L4_INVALID_CAP, u,
                              l4_msgtag(Response, 2, 0, 0), L4_IPC_BOTH_TIMEOUT_0)))
       Bench::fail("control reply");
 #ifdef TURINGOS_TEST_RECOVERY
+    if (!count && !seq) Recovery::stack("control", "startup");
     if (!count) Recovery::observe("control", 85, 115);
 #endif
 #ifdef TURINGOS_BBB
@@ -198,7 +230,17 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
   Gpio gpio;
   Board::Run board;
   Sensor sensor;
-  if (page) sensor.join();
+  Rt_status::Sample status{};
+  Rt_status::Control control;
+  status.cpu = cpu;
+  auto publish = [&] {
+    status.updated_ns = Bench::now_ns();
+    page->publish(status);
+  };
+  if (page) {
+    publish();
+    sensor.join();
+  }
   if (!call(gate, 0, Bench::now_ns() / 1000 + 2000000, page ? 0u : ~0u))
     Bench::fail("warmup");
   unsigned const period = hardware ? 10000 : Rt_status::Period_us;
@@ -212,6 +254,7 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
     Board::budget_probe(cpu);
     if (!board.report(0)) Bench::fail("BBB lab startup");
     gpio.open();
+    printf("BBB_RUN %llu\n", Bench::now_ns());
     puts("GPIO READY input=12 output=13");
     fflush(stdout);
   }
@@ -221,22 +264,62 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
   l4_kernel_clock_t before = 0, after = 0;
   auto thread = pthread_l4_cap(pthread_self());
   bool stats = !l4_error(l4_thread_stats_time(thread, &before));
-  Rt_status::Sample status{};
-  status.cpu = cpu;
+  if (page) {
+    status.phase = Rt_status::Phase::Wait_device;
+    publish();
+    Clock until = Rt::now_us() + Rt_status::Control::Startup_us;
+    // The warm-up exchange has confirmed the controller. Probe the device
+    // separately so boot latency cannot hide missed samples in normal operation.
+    for (;;) {
+      auto now = Rt::now_us();
+      if (now >= until) {
+        status.stop(Bench::now_ns());
+        page->publish(status);
+        Bench::fail("device readiness");
+      }
+      ++status.startup;
+      unsigned valid = sensor.sample(now, status);
+      status.device_reads = status.unavailable = 0;
+      status.device_max_us = 0;
+      if (valid) {
+        control.last_device = status.instance;
+        control.streak = 1;
+        status.phase = Rt_status::Phase::Ready;
+#ifdef TURINGOS_TEST_RECOVERY
+        Recovery::stack("input", "startup");
+#endif
+        publish();
+        break;
+      }
+      publish();
+      Bench::sleep_until_us(now + 20000);
+    }
+  }
   if (hardware) board.initial = Board::faults();
   Clock release = Bench::now_ns() / 1000;
   for (unsigned seq = 1; page || seq <= count; ++seq) {
     release += period;
     if (hardware) {
-      if (!gpio.receive(seq == 1 ? 10000000 : 100000)) break;
-      // Time at user delivery excludes the external edge to kernel IRQ.
+      if (Rt::schedule_v1(thread, cpu, 80, 2000, 4000)
+          || !gpio.receive(seq == 1 ? 10000000 : 100000)) break;
+
     } else Bench::sleep_until_us(release);
     Clock send = Bench::now_ns();
-    if (hardware) release = send / 1000;
+    Clock until = release + budget;
+    if (hardware) {
+      if (!board.deadline.arm(Bbb::read(Bbb::Gpio_dispatch_ns), board.last, send)) break;
+      release = board.deadline.dispatch / 1000;
+      until = board.deadline.rpc_us();
+    }
     unsigned sample = page ? sensor.sample(release, status) : ~0u;
-    if (!call(gate, seq, release + budget, sample)) break;
+    if (page && !control.enable(status, sample != 0, Bench::now_ns())) {
+      ++status.suppressed;
+      sample = 0;
+      if (status.failed) break;
+    }
+    if (!call(gate, seq, until, sample)) break;
     Clock reply = hardware ? Bench::now_ns() : 0;
-    if (hardware) gpio.set(seq & 1);
+    if (hardware && !board.deadline.commit(Bench::now_ns(), [&] { gpio.set(seq & 1); })) break;
     Clock finish = Bench::now_ns();
     total_rpc += finish - send;
     Clock elapsed = finish - release * 1000;
@@ -246,6 +329,7 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
     if (page) {
       status.completed = completed;
       // call() has checked the controller's actual reply against this state.
+      status.temperature_c100 = sample;
       status.sample_valid = sample != 0;
       status.output = sample ? seq & 1 : 0;
       status.last_ns = elapsed;
@@ -255,6 +339,14 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
       page->publish(status);
 #ifdef TURINGOS_TEST_RECOVERY
       Recovery::observe("input", 85, 115);
+      if (status.instance >= 1024 && status.sample_valid && status.recovery_us) {
+        static unsigned observed;
+        if (observed != status.instance) {
+          observed = status.instance;
+          Recovery::stack("input", status.instance == 1025 ? "exit" : "stall");
+          printf("RT_MANAGER resumed instance=%u output=%u seq=%u\n", observed, status.output, seq);
+        }
+      }
       if (seq == 125)
         printf("RT_RECOVERY samples=%u reads=%u fallback=%u stale=%u instance=%u max_ns=%u\n",
                completed, status.device_reads, status.unavailable, status.stale_handles,
@@ -264,9 +356,10 @@ int run(l4_cap_idx_t gate, bool hardware, Rt_status::Page *page = nullptr)
   }
   // The continuous demo exits only on failure. Never replay a late action.
   if (page) {
-    status.failed = 1;
-    status.updated_ns = Bench::now_ns();
+    status.stop(Bench::now_ns());
     page->publish(status);
+    printf("RT_STOP samples=%u missing=%u consecutive=%u age_us=%llu\n", completed,
+           status.unavailable, status.consecutive, Bench::now_ns()/1000 - release);
     Bench::fail("control deadline or RPC");
   }
   if (hardware) {

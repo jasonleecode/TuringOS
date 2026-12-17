@@ -4,7 +4,8 @@
 #include <l4/re/mem_alloc>
 
 namespace {
-l4_utcb_t *watched;
+l4_utcb_t *watched, *tracked;
+uintptr_t phase_low = UINTPTR_MAX;
 unsigned calls;
 uintptr_t lowest = UINTPTR_MAX, frame_base;
 unsigned entries;
@@ -35,9 +36,11 @@ void __cyg_profile_func_enter(void *, void *);
 void __cyg_profile_func_exit(void *, void *);
 void __cyg_profile_func_enter(void *, void *)
 {
-  if (!measuring()) return;
+  if (__atomic_load_n(&tracked, __ATOMIC_ACQUIRE) != l4_utcb()) return;
   uintptr_t sp;
   asm volatile("mov %0, sp" : "=r"(sp));
+  if (sp < phase_low) phase_low = sp;
+  if (!measuring()) return;
   if (sp < lowest) lowest = sp;
   ++entries;
 }
@@ -57,7 +60,18 @@ void __wrap_free(void *p) { account(); __real_free(p); }
 }
 
 void Recovery::origin(void *frame)
-{ frame_base = reinterpret_cast<uintptr_t>(frame); }
+{
+  frame_base = reinterpret_cast<uintptr_t>(frame);
+  __atomic_store_n(&tracked, l4_utcb(), __ATOMIC_RELEASE);
+}
+
+void Recovery::stack(char const *name, char const *phase)
+{
+  if (frame_base <= phase_low) Bench::fail("stack interval");
+  printf("RT_STACK thread=%s phase=%s depth=%lu\n", name, phase,
+         (unsigned long)(frame_base - phase_low));
+  phase_low = UINTPTR_MAX;
+}
 
 void Recovery::observe(char const *name, unsigned first, unsigned last)
 {

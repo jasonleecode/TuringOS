@@ -4,6 +4,7 @@
 #include <l4/turingos/net_ipc.h>
 #include <netinet/in.h>
 #include <algorithm>
+#include <l4/util/util.h>
 #include <cerrno>
 
 namespace {
@@ -16,7 +17,11 @@ public:
   {}
   ~Tcp_file() noexcept
   {
-    if (connected) net->close(handle);
+    if (!connected) return;
+    for (unsigned tries = 0; tries < 4; ++tries) {
+      if (net->close(handle) != -L4_EAGAIN) break;
+      l4_sleep(2);
+    }
   }
 
   int connect(const sockaddr *addr, socklen_t len) noexcept override
@@ -33,25 +38,29 @@ public:
   ssize_t recv(void *dst, size_t len, int flags) noexcept override
   {
     if (!connected) return -ENOTCONN;
-    if (flags) return -EOPNOTSUPP;
+    if (flags & ~MSG_DONTWAIT) return -EOPNOTSUPP;
     if (!len) return 0;
     unsigned n = std::min<size_t>(len, 128);
     // netd periodically releases its dispatcher while a blocking read is idle.
     for (;;) {
       L4::Ipc::Array<char> bytes(n, static_cast<char *>(dst));
       long r = net->recv(handle, n, bytes);
-      if (r != -L4_EAGAIN) return r < 0 ? r : bytes.length;
+      if (r != -L4_EAGAIN || flags & MSG_DONTWAIT) return r < 0 ? r : bytes.length;
+      l4_sleep(1);
     }
   }
 
   ssize_t send(const void *src, size_t len, int flags) noexcept override
   {
     if (!connected) return -ENOTCONN;
-    if (flags & ~MSG_NOSIGNAL) return -EOPNOTSUPP;
+    if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT)) return -EOPNOTSUPP;
     if (!len) return 0;
     unsigned sent = 0, n = std::min<size_t>(len, 128);
-    long r = net->send(handle, L4::Ipc::Array<char const>(n, static_cast<const char *>(src)), sent);
-    return r < 0 ? r : (ssize_t)sent;
+    for (;;) {
+      long r = net->send(handle, L4::Ipc::Array<char const>(n, static_cast<const char *>(src)), sent);
+      if (r != -L4_EAGAIN || flags & MSG_DONTWAIT) return r < 0 ? r : (ssize_t)sent;
+      l4_sleep(1);
+    }
   }
 
   ssize_t readv(const iovec *v, int n) noexcept override

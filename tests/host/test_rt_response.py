@@ -11,6 +11,7 @@ HARDWARE = Path(__file__).resolve().parents[1] / "hardware"
 sys.path.insert(0, str(HARDWARE))
 from check_gpio import COUNT, DEADLINE_NS, PERIOD_NS, trace
 from rt_response import analyze
+import manifest
 
 
 class ResponseTest(unittest.TestCase):
@@ -61,26 +62,73 @@ class ResponseTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 trace(bad, 1, None)
 
+    def test_manifest(self):
+        raw, kernel = manifest.EMPTY + b"kernel", b"kernel"
+        meta = dict(board="bbb", entry="bbb-rt-gpio", schema=1,
+                    modules=[dict(name="fiasco", sha256=manifest.digest(kernel))])
+        build = manifest.identity(meta, raw)
+        image = raw.replace(manifest.EMPTY, manifest.PREFIX + build.encode())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            record = dict(meta, build_id=build, image_sha256=manifest.digest(image))
+            path.write_text(json.dumps(record))
+            def check(data=image, board="bbb", entry="bbb-rt-gpio", binary=kernel):
+                return manifest.verify(data, path, board, entry, binary)
+            self.assertEqual(check(), record)
+            for change in (dict(data=image+b"!"), dict(board="virt"),
+                           dict(entry="bbb-rt-stress"), dict(binary=b"different")):
+                with self.assertRaises(ValueError):
+                    check(**change)
+            for invalid in [json.dumps(dict(record, compiler="other")),
+                            '{"schema":1,' + json.dumps(record)[1:]]:
+                path.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    check()
+
     def test_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             d = Path(directory)
-            (d / "image").write_bytes(b"test")
-            (d / "serial").write_text("GPIO READY input=12 output=13\n"
-                                      "RT_LOOP PASS source=irq samples=1000\n")
+            raw = manifest.EMPTY + b" BBB_EDGE BBB_BUDGET "
+            meta = dict(board="bbb", entry="bbb-rt-gpio", schema=1,
+                        modules=[dict(name=k) for k in ("rt-loop", "bbb-rt-gpio.cfg", "bbb-rt-gpio.io")])
+            build = manifest.identity(meta, raw)
+            image = raw.replace(manifest.EMPTY, manifest.PREFIX + build.encode())
+            (d / "image").write_bytes(image)
+            self.model["image_sha256"] = manifest.digest(image)
+            (d / "manifest.json").write_text(json.dumps(dict(meta, build_id=build,
+                                                            image_sha256=manifest.digest(image))))
+            log = (f"TURINGOS_BUILD {build}\nBBB_RUN 12345\nGPIO READY input=12 output=13\n"
+                   "BBB_RT timer=2 hz=24000000 irq=68 gpio=98 pll=1234 m2=1\n"
+                   "BBB_BUDGET grant_us=500 used_us=525 irq=1\n"
+                   "BBB_LOCK max_ticks=4 samples=32\nBBB_CONTROLLER faults=0\n"
+                   "BBB_TIMING masked_ticks=7 late_ticks=16 faults=0 stress=0\n"
+                   + "".join(f"BBB_EDGE {i} 50 {i} 70\n" for i in range(1, COUNT+1))
+                   + "RT_LOOP PASS source=irq samples=1000\n")
+            (d / "serial").write_text(log)
             (d / "model").write_text(json.dumps(self.model))
             with (d / "edges").open("w") as stream:
+                print(f"BBB_RUN,12345,test,{build}", file=stream)
                 print("timestamp_ns,channel,level", file=stream)
                 for i in range(COUNT):
                     t = i * PERIOD_NS
                     print(f"{t},in,1\n{t+999999},out,{1 - i % 2}", file=stream)
             command = [sys.executable, HARDWARE / "check_gpio.py",
                        "edges", "--image", "image", "--serial", "serial", "--board-id", "test",
-                       "--model", "model", "--uncertainty-ns"]
+                       "--profile", "baseline", "--model", "model", "--uncertainty-ns"]
             report = json.loads(subprocess.check_output(command + ["1"], cwd=d))
             self.assertEqual(report["observed_upper_ns"], report["analysis"]["conditional_bound_ns"])
             rejected = subprocess.run(command + ["2"], cwd=d, capture_output=True)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn(b"exceeds the model bound", rejected.stderr)
+            for bad in [log.replace("12345", "99999"), log.replace(build, "00"), log + "BBB_RUN 777",
+                        log.replace("BBB_RUN 12345\n", "") + "BBB_RUN 12345\n",
+                        log.replace("BBB_EDGE 1 50 1 70", "BBB_EDGE 1 1000000 800000 1"),
+                        log.replace("BBB_EDGE 1 50 1 70", "BBB_EDGE 1 1000000 700000 200001")]:
+                (d / "serial").write_text(bad)
+                self.assertNotEqual(subprocess.run(command + ["1"], cwd=d, capture_output=True).returncode, 0)
+            (d / "serial").write_text(log)
+            (d / "image").write_bytes(b"wrong profile")
+            self.assertNotEqual(subprocess.run(command + ["1"], cwd=d, capture_output=True).returncode, 0)
 
 
 if __name__ == "__main__":

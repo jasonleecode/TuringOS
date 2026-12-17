@@ -9,7 +9,7 @@ using namespace Rt;
 struct Binding {
   std::atomic<l4_utcb_t *> thread{nullptr};
   l4_cap_idx_t gate;
-  unsigned owned = 0;
+  unsigned owned = 0, generation = 0;
 };
 Binding bindings[8];
 // No queueing for Try_lock. Bound the transport even if the private gate
@@ -39,7 +39,7 @@ void departing(void *arg)
   }
   // Keep destroy() blocked until the old owner is gone from the broker.
   // An unconfirmed release must not let a new mutex reuse a live lock ID.
-  if (!Client(b.gate).abandon(now_us() + 2000000))
+  if (!Client(b.gate, b.generation).abandon(now_us() + 2000000))
     for (unsigned i = 0; i < 4; ++i)
       if (b.owned & (1u << i))
         __atomic_sub_fetch(&slots[i].mutex.load()->__m_count, 1, __ATOMIC_ACQ_REL);
@@ -63,7 +63,7 @@ int slot(pthread_mutex_t *m)
 }
 }
 
-int Rt::bind_pthread(l4_cap_idx_t gate)
+int Rt::bind_pthread(l4_cap_idx_t gate, unsigned generation)
 {
   if (self()) return EALREADY;
   int rc = pthread_once(&once, create_key);
@@ -72,6 +72,7 @@ int Rt::bind_pthread(l4_cap_idx_t gate)
     l4_utcb_t *empty = nullptr;
     if (b.thread.compare_exchange_strong(empty, l4_utcb())) {
       b.gate = gate;
+      b.generation = generation;
       rc = pthread_setspecific(key, &b);
       if (rc) b.thread.store(nullptr);
       return rc;
@@ -148,8 +149,8 @@ int __l4_pi_lock(pthread_mutex_t *m, timespec const *absolute, int attempt)
   int id = slot(m);
   if (id < 0 || !b) return EINVAL;
   if (slots[id].health.load() == Poisoned) return ENOTRECOVERABLE;
-  Client client(b->gate);
-  Time start = now_us(), end = attempt ? start + Probe_us : UINT64_MAX;
+  Client client(b->gate, b->generation);
+  Time start = now_us(), end = start + (attempt ? Probe_us : 2000000);
   bool expired = false;
   if (absolute) {
     timespec now;
@@ -182,7 +183,7 @@ int __l4_pi_lock(pthread_mutex_t *m, timespec const *absolute, int attempt)
     // The previous owner abandoned the data during handoff. If release
     // cannot be confirmed, retain the reference for TLS cleanup and block
     // destruction/reuse of this slot.
-    Time release = end == UINT64_MAX ? now_us() + Release_us : end;
+    Time release = end;
     if (client.unlock(id, release)) {
       b->owned |= 1u << id;
       return ENOTRECOVERABLE;
@@ -200,7 +201,7 @@ int __l4_pi_unlock(pthread_mutex_t *m)
   if (id < 0 || !b) return EINVAL;
   if (!(b->owned & (1u << id))) return EPERM;
   if (slots[id].health.load() == Owner_dead) slots[id].health.store(Poisoned);
-  int rc = Client(b->gate).unlock(id, now_us() + Release_us);
+  int rc = Client(b->gate, b->generation).unlock(id, now_us() + Release_us);
   if (!rc) {
     b->owned &= ~(1u << id);
     __atomic_sub_fetch(&m->__m_count, 1, __ATOMIC_ACQ_REL);

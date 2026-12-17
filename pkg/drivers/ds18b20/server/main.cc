@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <pthread.h>
 #include <pthread-l4.h>
+#include <l4/util/util.h>
 
 #include <l4/re/env>
 #include <l4/re/namespace>
@@ -52,6 +53,9 @@ int simulated_temperature()
 void *sample_worker(void *)
 {
   using namespace Rt;
+#ifdef TURINGOS_TEST_RECOVERY
+  Recovery::origin(__builtin_frame_address(0));
+#endif
   Client c(L4Re::Env::env()->get_cap<void>("rt_temp").cap());
   Resource<1> sessions;
   sessions.prepare();
@@ -59,7 +63,7 @@ void *sample_worker(void *)
       || !sessions.set_instance(c.instance())) exit(1);
   constexpr Time Lease_us = 500000;
 #ifdef TURINGOS_TEST_RECOVERY
-  Recovery::origin(__builtin_frame_address(0));
+  if (c.instance() == 1) Recovery::stack("temp0", "startup");
   Recovery::Fault fault;
 #endif
   for (;;) {
@@ -67,6 +71,17 @@ void *sample_worker(void *)
     int rc = c.receive(m, sessions.next_expiry(now_us() + Lease_us));
     Time now = now_us();
     sessions.expire(now);
+    if (rc == ESTALE) {
+      if (c.rejoin(pthread_l4_cap(pthread_self()), now_us() + 100000)) {
+        l4_sleep(10);
+        continue;
+      }
+      printf("RT_MANAGER device instance=%u\n", c.instance());
+      sessions = {};
+      if (!sessions.set_instance(c.instance())) exit(1);
+      continue;
+    }
+    if (rc == EIO) { l4_sleep(10); continue; }
     if (rc == ETIMEDOUT) continue;
     if (rc) exit(1);
     unsigned peer = m.sender;
@@ -86,7 +101,7 @@ void *sample_worker(void *)
 #ifdef TURINGOS_TEST_RECOVERY
     fault.replied(c, m, rc);
 #endif
-    if (rc && rc != ETIMEDOUT) exit(1);
+    if (rc && rc != ETIMEDOUT && rc != EIO && rc != ESTALE) exit(1);
   }
 }
 

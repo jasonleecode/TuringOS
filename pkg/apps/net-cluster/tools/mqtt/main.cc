@@ -51,19 +51,29 @@ int dec_rl(const uint8_t *buf, int *pos, int end)
 
 bool mq_send(const uint8_t *p, int n)
 {
-  l4_uint32_t sent = 0;
-  return g_netd->send(g_h, L4::Ipc::Array<char const>(n, (char const *)p), sent)
-         == L4_EOK;
+  auto until = l4_kip_clock(l4re_kip()) + 2000000;
+  while (n && l4_kip_clock(l4re_kip()) < until) {
+    l4_uint32_t sent = 0;
+    long rc = g_netd->send(g_h, L4::Ipc::Array<char const>(n, (char const *)p), sent);
+    if (rc == -L4_EAGAIN) { l4_sleep(1); continue; }
+    if (rc || !sent || sent > unsigned(n)) return false;
+    n -= sent;
+    p += sent;
+  }
+  return !n;
 }
 
-/* One netd recv (bounded by netd's recv timeout); returns bytes (0 = none). */
 int mq_recv(uint8_t *buf, int max)
 {
-  L4::Ipc::Array<char> a(max, (char *)buf);
-  long r = g_netd->recv(g_h, max, a);
-  if (r == -L4_EAGAIN) return 0;
-  if (r != L4_EOK || a.length == 0) return -1;
-  return a.length;
+  auto until = l4_kip_clock(l4re_kip()) + 2000000;
+  do {
+    L4::Ipc::Array<char> a(max, (char *)buf);
+    long r = g_netd->recv(g_h, max, a);
+    if (r == -L4_EAGAIN) { l4_sleep(1); continue; }
+    if (r != L4_EOK || !a.length) return -1;
+    return a.length;
+  } while (l4_kip_clock(l4re_kip()) < until);
+  return 0;
 }
 
 bool mqtt_connect(const char *client_id)

@@ -23,6 +23,23 @@ struct Budget {
   Credit credits[Capacity]{};
   unsigned head = 0, size = 0;
   Time debt = 0, observed = 0;
+  // A separate request ledger reserves service WCET at submission.
+  // Grant accounting remains local to the thread which executed the work.
+  Time delegated = 0;
+  unsigned spent = 0;
+  bool fits(Time cost) const
+  {
+    return !kernel() || (!low && cost + spent + delegated <= limit - reserve);
+  }
+  void reset_instance()
+  {
+    Budget clean{};
+    clean.limit = limit;
+    clean.period = period;
+    clean.reserve = reserve;
+    clean.mode = mode;
+    *this = clean;
+  }
   bool low = false, project = true;
 
   bool kernel() const { return mode == Kernel; }
@@ -31,23 +48,19 @@ struct Budget {
   {
     if (limit > period || (!limit != !period)) return false;
     if (kernel())
-      return limit && reserve < limit && limit <= 65535
-             && quantum <= 25500 && quantum % 100 == 0;
+      return limit && reserve < limit && limit <= 1000000
+             && quantum <= 1000000;
     return !reserve && (mode == Fixed || (mode == Sporadic && limit))
            && (quantum >> 24) != 0xb7;
   }
 
-  // The scheduler proxy forwards legacy quantum unchanged. A zero credit
-  // changes priority without resetting the thread's remaining allowance.
-  unsigned quantum_arg(unsigned quantum) const
-  {
-    if (!kernel()) return quantum;
-    return 0xb7000000u | ((quantum / 100) << 16) | (refill ? limit - reserve : 0);
-  }
+  unsigned grant_us() const { return kernel() && refill ? limit - reserve : 0; }
 
   void granted(Time now)
   {
     refill = false;
+    spent = 0;
+    delegated = 0;
     next = now + period;
   }
 
@@ -86,6 +99,7 @@ struct Budget {
     throttles = stops;
     background = consumed - baseline > total ? consumed - baseline - total : 0;
     // A low-priority message may also run at one with credit remaining.
+    spent = used;
     low = !refill && used >= limit - reserve;
     if (!refill && now >= next) {
       refill = true;
@@ -160,7 +174,9 @@ struct Actor {
   Time listening = 0;
   bool active = false, retired = false;
   bool supervised = false;
-  unsigned generation = 0;
+  unsigned generation = 0, generation_limit = 0xfff;
+  unsigned wcet = 0, blocking = 0, reserved = 0;
+  Time service_start = 0, served_us = 0;
   Budget budget{};
   unsigned dependency = None, waiting = Locks;
   Time deadline = 0, order = 0, parked_until = 0, submitted = 0;
@@ -181,7 +197,8 @@ struct Actor {
     gate[n] = 0;
     unsigned target = 0;
     unsigned *fields[] = {&base, &target, &locks, &budget.limit, &budget.period,
-                          &cpu, &quantum, &budget.mode, &budget.reserve, &pool, &migration_mask};
+                          &cpu, &quantum, &budget.mode, &budget.reserve, &pool, &migration_mask,
+                          &wcet, &blocking};
     n = 0;
     for (auto field : fields) {
       if (!*s) break;
@@ -196,6 +213,8 @@ struct Actor {
       ++n;
     }
     if (*s || (n != 5 && n < 8) || (budget.kernel() && n < 9)) return false;
+    if (wcet && (!budget.kernel() || wcet > budget.limit - budget.reserve)) return false;
+    if ((blocking && !wcet) || n == 12) return false;
     if (target > count || pool > Clients || !budget.valid(quantum)) return false;
     server = target ? target - 1 : None;
     return true;
@@ -209,7 +228,9 @@ struct Actor {
     if (active) return EALREADY;
     if (previous) return ESTALE;
     if (supervised) {
-      if (generation >= 0xfff) return EOVERFLOW;
+      if (generation >= generation_limit) return EOVERFLOW;
+      budget.reset_instance();
+      service_start = served_us = 0;
       ++generation;
     } else if (retired) return ECONNRESET;
     active = true;
@@ -223,6 +244,7 @@ struct Actor {
     dependency = None;
     waiting = Locks;
     deadline = 0;
+    reserved = 0;
   }
 };
 
@@ -261,7 +283,29 @@ class Policy {
 
   // Only brokered messages may move to another worker. Explicit Begin
   // still names the exact receiver of the application's own IPC.
-  int route(unsigned id, unsigned &best, Time until) const
+  bool feasible(unsigned from, unsigned target, Time now, Time until, bool reserved) const
+  {
+    auto const &s = actor[target];
+    auto const &payer = actor[from];
+    if (!s.wcet) return !reserved || !payer.reserved;
+    if (until <= now || (reserved && payer.reserved < s.wcet)) return false;
+    if (!reserved && !payer.budget.fits(s.wcet)) return false;
+    // Include unfinished service and all requests already ahead. Under
+    // overload reject rather than relying on an optimistic replenishment.
+    Time demand = s.wcet;
+    if (s.serving != None) demand += s.wcet;
+    for (unsigned i = 0; i < Clients; ++i)
+      if (i != from && actor[i].dependency == target && actor[i].state == Actor::Queued
+          && (!reserved || actor[i].order < payer.order))
+        demand += s.wcet;
+    // Blocking is a bound on total non-executing time from submission,
+    // including the queue. Do not charge the same wait again at delivery.
+    Time waited = reserved && now > payer.submitted ? now - payer.submitted : 0;
+    Time remaining = waited >= s.blocking ? 0 : s.blocking - waited;
+    return demand + remaining <= until - now && s.budget.fits(demand);
+  }
+
+  int route(unsigned id, unsigned &best, Time until, Time now = 0, bool reserved = false) const
   {
     unsigned target = actor[id].server;
     if (target == None) return EPERM;
@@ -278,7 +322,7 @@ class Policy {
       if (cycle(id, i)) { cyclic = true; continue; }
       // Do not accept a deadline that already precedes the next grant
       // of a known depleted receiver. A different pool member may qualify.
-      if (blocked_until_grant(i, until)) {
+      if (!feasible(id, i, now, until, reserved) || blocked_until_grant(i, until)) {
         unavailable = true;
         continue;
       }
@@ -327,7 +371,7 @@ public:
       unsigned peer = i;
       for (unsigned depth = 0; peer != None && depth < Clients; ++depth) {
         auto const &a = actor[peer];
-        if (a.budget.kernel() && a.budget.next >= until) mask |= 1u << peer;
+        if (a.budget.kernel() && (a.wcet || a.budget.next >= until)) mask |= 1u << peer;
         if (a.deadline < until) break;
         peer = a.dependency;
       }
@@ -438,10 +482,12 @@ public:
   {
     if (until <= now) return ETIMEDOUT;
     unsigned target;
-    int rc = route(id, target, until);
+    int rc = route(id, target, until, now);
     if (rc) return rc;
     rc = wait(id, target, Locks, now, until);
     if (rc) return rc;
+    actor[id].reserved = actor[target].wcet;
+    if (actor[id].budget.kernel()) actor[id].budget.delegated += actor[id].reserved;
     actor[id].state = Actor::Queued;
     actor[id].submitted = now;
     actor[id].payload = data;
@@ -455,13 +501,13 @@ public:
     return EINPROGRESS;
   }
 
-  unsigned best_sender(unsigned server) const
+  unsigned best_sender(unsigned server, Time now = 0) const
   {
     unsigned best = None;
     for (unsigned i = 0; i < Clients; ++i) {
       auto const &a = actor[i];
       if (a.state != Actor::Queued || !member(a.server, server) || cycle(i, server)) continue;
-      if (blocked_until_grant(server, a.deadline)) continue;
+      if (!feasible(i, server, now, a.deadline, true) || blocked_until_grant(server, a.deadline)) continue;
       if (best == None || a.effective > actor[best].effective
           || (a.effective == actor[best].effective && a.order < actor[best].order))
         best = i;
@@ -474,6 +520,7 @@ public:
     auto &s = actor[server];
     s.listening = 0;
     s.serving = id;
+    s.service_start = s.budget.foreground;
     // Temporary donations propagate through the graph and can be revoked
     // independently of the priority carried by this message.
     s.message_priority = actor[id].priority();
@@ -489,7 +536,14 @@ public:
     s.serving = None;
     if (actor[id].state != Actor::Selected || actor[id].dependency != server)
       return ETIMEDOUT;
-    actor[id].cancel();
+    auto &client = actor[id];
+    if (client.reserved && s.budget.foreground >= s.service_start) {
+      Time cost = s.budget.foreground - s.service_start;
+      client.served_us += cost;
+      if (client.budget.kernel() && cost > client.reserved)
+        client.budget.delegated += cost - client.reserved;
+    }
+    client.cancel();
     return 0;
   }
 
@@ -570,7 +624,7 @@ public:
       auto &peer = actor[i];
       if (peer.dependency != id || peer.waiting != Locks) continue;
       unsigned target;
-      if (peer.state == Actor::Queued && peer.deadline > now && !route(i, target, peer.deadline)) {
+      if (peer.state == Actor::Queued && peer.deadline > now && !route(i, target, peer.deadline, now, true)) {
         peer.dependency = target;
         continue;
       }

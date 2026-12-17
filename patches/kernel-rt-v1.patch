@@ -1,0 +1,359 @@
+diff --git a/src/kern/sched_context-fixed_prio.cpp b/src/kern/sched_context-fixed_prio.cpp
+--- a/src/kern/sched_context-fixed_prio.cpp
++++ b/src/kern/sched_context-fixed_prio.cpp
+@@ -24,9 +24,19 @@
+   template<typename T>
+   friend struct Jdb_thread_list_policy;
+ 
++#ifdef CONFIG_TURINGOS_RT
++  struct Rt_v1 : L4_sched_param
++  {
++    enum : Smword { Class = -3 };
++    Mword priority, quantum_us, grant_us, clear, inherit_ceiling;
++  };
++#endif
+   union Sp
+   {
+     L4_sched_param p;
++#ifdef CONFIG_TURINGOS_RT
++    Rt_v1 rt;
++#endif
+     L4_sched_param_legacy legacy_fixed_prio;
+     L4_sched_param_fixed_prio fixed_prio;
+   };
+@@ -39,6 +49,10 @@
+   void rt_enter(Unsigned64 now);
+   void rt_leave(Unsigned64 now, bool interrupt = false);
+   void rt_snapshot(Mword *out) const;
++  void pi_receive(Mword caller, unsigned priority, Unsigned64 until);
++  void pi_drop(Mword caller = 0, bool expired = false);
++  Unsigned64 pi_bound(Unsigned64 t) const
++  { return _pi_timer.owner && _pi_until < t ? _pi_until : t; }
+ #endif
+ 
+   class Ready_queue_base : public Ready_queue_fp<Sched_context>
+@@ -58,6 +72,17 @@
+   unsigned short _prio;
+ #ifdef CONFIG_TURINGOS_RT
+   bool _fifo = false;
++  // One implicit synchronous reply at a time. The address is an opaque
++  // comparison key, never a remote Thread reference.
++  unsigned _pi_ceiling = 0, _pi_base = 0;
++  Mword _pi_caller = 0;
++  Unsigned64 _pi_until = 0;
++  struct Pi_timer final : Timeout
++  {
++    Sched_context *owner = nullptr;
++    Reschedule expired() override;
++  } _pi_timer;
++  void pi_priority(unsigned priority);
+   // Independent of the RR timeslice, which may be donated or replenished.
+   struct Budget_timer final : Timeout
+   {
+@@ -85,6 +110,53 @@
+ IMPLEMENTATION [sched_fixed_prio && turingos_rt]:
+ 
+ #include "timer.h"
++
++IMPLEMENT
++void
++Sched_context::pi_priority(unsigned priority)
++{
++  if (_rt_grant && _rt_used >= _rt_grant) return;
++  auto &q = rq.current();
++  bool queued = in_ready_list();
++  if (queued) q.dequeue(this);
++  _prio = priority;
++  if (queued) q.enqueue(this, false);
++}
++
++IMPLEMENT
++void
++Sched_context::pi_drop(Mword caller, bool expired)
++{
++  if (!_pi_timer.owner || (caller && caller != _pi_caller)) return;
++  if (!expired) _pi_timer.reset();
++  _pi_timer.owner = nullptr;
++  pi_priority(_pi_base);
++}
++
++IMPLEMENT
++Reschedule
++Sched_context::Pi_timer::expired()
++{
++  owner->pi_drop(0, true);
++  return Reschedule::Yes;
++}
++
++IMPLEMENT
++void
++Sched_context::pi_receive(Mword caller, unsigned priority, Unsigned64 until)
++{
++  if (!_pi_ceiling) return;
++  pi_drop();
++  if (priority > _pi_ceiling) priority = _pi_ceiling;
++  if (priority <= _prio || !until || until <= Timer::system_clock()
++      || (_rt_grant && (_rt_used >= _rt_grant || _prio <= 1))) return;
++  _pi_base = _prio;
++  _pi_caller = caller;
++  _pi_until = until;
++  pi_priority(priority);
++  _pi_timer.owner = this;
++  _pi_timer.set(until);
++}
+ 
+ IMPLEMENT
+ void
+@@ -180,7 +252,11 @@
+ Mword
+ Sched_context::sched_classes()
+ {
+-  return 1UL << (-L4_sched_param_fixed_prio::Class);
++  Mword classes = 1UL << (-L4_sched_param_fixed_prio::Class);
++#ifdef CONFIG_TURINGOS_RT
++  classes |= 1UL << (-Rt_v1::Class);
++#endif
++  return classes;
+ }
+ 
+ PUBLIC static constexpr
+@@ -197,6 +273,15 @@
+   Sp const *p = reinterpret_cast<Sp const *>(_p);
+   switch (p->p.sched_class)
+     {
++#ifdef CONFIG_TURINGOS_RT
++    case Rt_v1::Class:
++      if (p->rt.length != sizeof(Rt_v1) || !p->rt.priority || p->rt.priority > 255
++          || p->rt.quantum_us > 1000000 || p->rt.grant_us > 1000000
++          || p->rt.clear > 1 || (p->rt.grant_us && (p->rt.clear || p->rt.priority == 1))
++          || p->rt.inherit_ceiling > 255)
++        return -L4_err::EInval;
++      break;
++#endif
+     case L4_sched_param_fixed_prio::Class:
+       if (!_p->check_length<L4_sched_param_fixed_prio>())
+         return -L4_err::EInval;
+@@ -207,6 +292,10 @@
+     default:
+       if (!_p->is_legacy())
+         return -L4_err::ERange;
++#ifdef CONFIG_TURINGOS_RT
++      if ((p->legacy_fixed_prio.quantum >> 24) == 0xb7)
++        return -L4_err::EInval;
++#endif
+       if (p->legacy_fixed_prio.prio <= Smword{Config::Kernel_prio})
+         return -L4_err::EInval;
+       break;
+@@ -220,6 +309,9 @@
+ Sched_context::set(L4_sched_param const *_p)
+ {
+   Sp const *p = reinterpret_cast<Sp const *>(_p);
++#ifdef CONFIG_TURINGOS_RT
++  pi_drop();
++#endif
+   if (_p->is_legacy())
+     {
+       // legacy fixed prio
+@@ -231,28 +323,8 @@
+ #ifdef CONFIG_TURINGOS_RT
+       _fifo = _quantum == 0xffffffffU;
+       if (_fifo) _quantum = Config::Default_time_slice;
+-      // The legacy scheduler capability still authorizes the requested
+-      // priority. 0xb7 | RR slice in 100 us | new credit in us.
+-      // Credit zero updates inherited priority without renewing a grant.
+-      if ((_quantum >> 24) == 0xb7)
+-        {
+-          unsigned grant = _quantum & 0xffffU;
+-          _quantum = ((_quantum >> 16) & 255) * 100;
+-          if (!_quantum)
+-            _quantum = Config::Default_time_slice;
+-          // A participant has a scheduler ceiling of one. It may lower
+-          // itself, but cannot replace or erase an existing CPU grant.
+-          if (grant && _prio > 1)
+-            {
+-              _rt_grant = grant;
+-              _rt_used = 0;
+-              ++_rt_grants;
+-            }
+-          else if (_prio > 1 && _rt_used >= _rt_grant)
+-            _prio = 1;
+-        }
+-      else if (_prio > 1)
+-        _rt_grant = 0;
++      if (_rt_grant && _rt_used >= _rt_grant) _prio = 1;
++      _pi_ceiling = 0;
+ #endif
+       if (p->legacy_fixed_prio.quantum == 0)
+         _quantum = Config::Default_time_slice;
+@@ -261,6 +333,23 @@
+ 
+   switch (p->p.sched_class)
+     {
++#ifdef CONFIG_TURINGOS_RT
++    case Rt_v1::Class:
++      _fifo = false;
++      _prio = p->rt.priority;
++      _pi_ceiling = p->rt.inherit_ceiling;
++      _quantum = p->rt.quantum_us ? p->rt.quantum_us : Config::Default_time_slice;
++      if (p->rt.clear)
++        _rt_grant = _rt_used = 0;
++      if (p->rt.grant_us)
++        {
++          _rt_grant = p->rt.grant_us;
++          _rt_used = 0;
++          ++_rt_grants;
++        }
++      if (_rt_grant && _rt_used >= _rt_grant) _prio = 1;
++      break;
++#endif
+     case L4_sched_param_fixed_prio::Class:
+       _prio = p->fixed_prio.prio;
+       if (p->fixed_prio.prio > 255)
+@@ -268,8 +357,8 @@
+ 
+ #ifdef CONFIG_TURINGOS_RT
+       _fifo = false;
+-      if (_prio > 1)
+-        _rt_grant = 0;
++      _pi_ceiling = 0;
++      if (_rt_grant && _rt_used >= _rt_grant) _prio = 1;
+ #endif
+       _quantum = p->fixed_prio.quantum;
+       if (p->fixed_prio.quantum == 0)
+diff --git a/src/kern/thread-ipc.cpp b/src/kern/thread-ipc.cpp
+--- a/src/kern/thread-ipc.cpp
++++ b/src/kern/thread-ipc.cpp
+@@ -73,6 +73,10 @@
+   // Used by Thread::ipc_send_msg().
+   Syscall_frame *_snd_regs;
+   Mword _from_spec;
++#ifdef CONFIG_TURINGOS_RT
++  Unsigned64 _pi_call_until = 0;
++  unsigned _pi_call_priority = 0;
++#endif
+   // Used when the IPC receiver executes ipc_send_msg() in the context of the
+   // next sender. Otherwise we can use `rights` from `do_ipc()` directly.
+   L4_fpage::Rights _ipc_send_rights;
+@@ -592,7 +596,19 @@
+   assert (this == current());
+ 
+ #ifdef CONFIG_TURINGOS_RT
+-  rt_event(partner ? (have_receive ? 3 : 4) : 5, Timer::system_clock());
++  auto stamp = Timer::system_clock();
++  rt_event(partner ? (have_receive ? 3 : 4) : 5, stamp);
++  auto sc = sched_context();
++  if (partner) sc->pi_drop(reinterpret_cast<Mword>(partner));
++  _pi_call_until = 0;
++  // Snapshot on the sender CPU. Never read a remote ready queue.
++  if (partner && have_receive && sender == partner && !tag.items()
++      && !t.rcv.is_zero() && !t.rcv.is_never())
++    {
++      auto end = t.rcv.microsecs(stamp, utcb().access(true));
++      _pi_call_until = sc->pi_bound(end);
++      _pi_call_priority = sc->prio();
++    }
+ #endif
+   bool do_switch = false;
+ 
+@@ -866,7 +882,14 @@
+ 
+   // setup the reply capability in case of a call
+   if (success && open_wait && is_partner(receiver))
+-    receiver->set_reply_cap(this, rights);
++    {
++      receiver->set_reply_cap(this, rights);
++#ifdef CONFIG_TURINGOS_RT
++      if (!tag.items() && receiver->home_cpu() == current_cpu() && _pi_call_until)
++        receiver->sched_context()->pi_receive(reinterpret_cast<Mword>(this),
++                                              _pi_call_priority, _pi_call_until);
++#endif
++    }
+ 
+   return success;
+ }
+diff --git a/src/kern/thread.cpp b/src/kern/thread.cpp
+--- a/src/kern/thread.cpp
++++ b/src/kern/thread.cpp
+@@ -523,6 +523,9 @@
+ 
+   // In case we're engaged in a call. So far, we just detach us. The caller is
+   // left waiting forever...
++#ifdef CONFIG_TURINGOS_RT
++  sched_context()->pi_drop();
++#endif
+   reset_reply_cap(Implicit_reply_cap_index);
+ 
+   // If other threads want to send me IPC messages, abort these operations.
+diff --git a/src/kern/scheduler.cpp b/src/kern/scheduler.cpp
+--- a/src/kern/scheduler.cpp
++++ b/src/kern/scheduler.cpp
+@@ -17,6 +17,7 @@
+     Info       = 0,
+     Run_thread = 1,
+     Idle_time  = 2,
++    Run_rt     = 3,
+   };
+ 
+   static Global_data<Scheduler> scheduler;
+@@ -86,6 +87,11 @@
+ 
+   static_assert(sizeof(L4_sched_param_legacy) <= sizeof(L4_sched_param),
+                 "Adapt above check");
++
++  // Never accept a budget through the legacy operation (including a
++  // truncated request), nor interpret an extension as a legacy priority.
++  if ((Op{utcb->values[0]} == Op::Run_rt) != (sched_param->sched_class == -3))
++    return commit_result(-L4_err::EInval);
+ 
+   int ret = Sched_context::check_param(sched_param);
+   if (ret < 0) [[unlikely]]
+@@ -187,6 +193,9 @@
+   switch (Op{iutcb->values[0]})
+     {
+     case Op::Info:       return Msg_sched_info::call(this, tag, iutcb, outcb);
++#ifdef CONFIG_TURINGOS_RT
++    case Op::Run_rt:
++#endif
+     case Op::Run_thread: return sys_run(rights, f, iutcb);
+     case Op::Idle_time:  return Msg_sched_idle::call(this, tag, iutcb, outcb);
+     default:             return commit_result(-L4_err::ENosys);
+diff --git a/src/kern/context.cpp b/src/kern/context.cpp
+--- a/src/kern/context.cpp
++++ b/src/kern/context.cpp
+@@ -321,10 +321,11 @@
+ #ifdef CONFIG_TURINGOS_RT
+   // Private per-thread buffer. Never expose kernel pointers or partner IDs.
+   Unsigned32 _rt_seq = 0;
+-  Unsigned32 _rt_pager_faults = 0;
++  Unsigned32 _rt_pager_faults = 0, _rt_calls = 0;
+   Unsigned32 _rt_log[8][2] = {};
+   void rt_event(unsigned type, Unsigned64 us)
+   {
++    if (type == 3) ++_rt_calls;
+     unsigned slot = _rt_seq++ % 8;
+     _rt_log[slot][0] = static_cast<Unsigned32>(us);
+     _rt_log[slot][1] = (type << 24)
+diff --git a/src/kern/thread_object.cpp b/src/kern/thread_object.cpp
+--- a/src/kern/thread_object.cpp
++++ b/src/kern/thread_object.cpp
+@@ -739,7 +739,7 @@
+       return commit_result(0, 10);
+     }
+   // A two-word self query is distinct from the public one-word CPU clock.
+-  if (tag.words() == 2 && (utcb->values[1] == 0x52545431 || utcb->values[1] == 0x52545432))
++  if (tag.words() == 2 && utcb->values[1] >= 0x52545431 && utcb->values[1] <= 0x52545433)
+     {
+       if (this != current())
+         return commit_result(-L4_err::EPerm);
+@@ -754,7 +754,10 @@
+       if (cookie == 0x52545431)
+         return commit_result(0, 18);
+       out->values[18] = _rt_pager_faults;
+-      return commit_result(0, 19);
++      if (cookie == 0x52545432)
++        return commit_result(0, 19);
++      out->values[19] = _rt_calls;
++      return commit_result(0, 20);
+     }
+ #else
+   (void)tag;

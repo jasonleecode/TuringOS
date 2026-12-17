@@ -34,6 +34,7 @@ public:
       }
       if (reads == 10) memory(gen);
       if ((gen == 1 && reads == 14) || (gen == 2 && reads == 20)) {
+        stack("temp0", gen == 1 ? "exit" : "late");
         printf("RT_DRIVER_EXIT instance=%u request=%llu read=%u phase=before_reply at_us=%llu\n",
                gen, (unsigned long long)m.request, reads, (unsigned long long)Rt::now_us());
         fflush(stdout);

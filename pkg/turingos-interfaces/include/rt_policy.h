@@ -16,7 +16,7 @@ inline Time now_us() { return l4_kip_clock_ns(l4re_kip()) / 1000; }
 
 struct Status_info {
   unsigned priority, throttles, renewals;
-  Time peak_us, foreground_peak_us, background_us;
+  Time peak_us, foreground_peak_us, background_us, served_us;
 };
 
 struct Message {
@@ -54,7 +54,7 @@ class Client {
     if (op == Register && !mr[0]) generation = mr[6];
     if (info) *info = {unsigned(mr[1]), unsigned(mr[2]), unsigned(mr[3]),
                        mr[4] | (Time(mr[5]) << 32), mr[10] | (Time(mr[11]) << 32),
-                       mr[12] | (Time(mr[13]) << 32)};
+                       mr[12] | (Time(mr[13]) << 32), mr[8] | (Time(mr[9]) << 32)};
     if (msg) {
       *msg = {unsigned(mr[6]), unsigned(mr[7]), mr[8] | (Time(mr[9]) << 32), 0, 0, unsigned(mr[1])};
       if (delivered) {
@@ -65,12 +65,21 @@ class Client {
     return int(mr[0]);
   }
 public:
-  explicit Client(l4_cap_idx_t endpoint) : gate(endpoint) {}
+  explicit Client(l4_cap_idx_t endpoint, unsigned instance = 0) : gate(endpoint), generation(instance) {}
   unsigned instance() const { return generation; }
   // Accepted only on the supervisor's separate gate after driver teardown.
   int revoke(Time until) const { return request(Revoke, 0, until); }
   int join(l4_cap_idx_t thread, Time until) const
   { return request(Register, 0, until, nullptr, thread); }
+  // Re-open only the registration. Never replay a lost data request.
+  int rejoin(l4_cap_idx_t thread, Time until) const
+  {
+    auto previous = generation;
+    generation = 0;
+    int rc = join(thread, until);
+    if (rc) generation = previous;
+    return rc;
+  }
   int status(Status_info &info, Time until) const
   { return request(Status, 0, until, &info); }
   int retire(Time until) const { return request(Retire, 0, until); }

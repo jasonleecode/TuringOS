@@ -728,6 +728,8 @@ startup(char const *cmdline)
     }
 
   puts("\nL4 Bootstrapper");
+  // Fixed-size bootstrap field, outside the modules and their checksums.
+  puts("TURINGOS_BUILD 0000000000000000000000000000000000000000000000000000000000000000");
   puts("  Compiled with: "
 #if defined(__clang__)
       "Clang"
