@@ -1,0 +1,15 @@
+diff --git a/src/kern/vkey.cpp b/src/kern/vkey.cpp
+index 0da0f9267..32981749f 100644
+--- a/src/kern/vkey.cpp
++++ b/src/kern/vkey.cpp
+@@ -183,8 +183,8 @@ Vkey::check_()
+ 	case KEY_TAB:          hit |= add(9); break;
+ 	case KEY_ESC:          hit |= add(27); break;
+ 	case KEY_SINGLE_ESC:   hit |= add(27); break;
+-	case KEY_RETURN:       hit |= add(13); break;
+-	case KEY_RETURN_2:     hit |= add(13); break;
++	// Preserve CR and LF separately. Vlog applies the configured
++	// input translation, and a raw consumer can recognize CRLF.
+ 	default:               hit |= add(c); break;
+ 	}
+     }

@@ -54,11 +54,11 @@ try:
     child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10)
     child.sendline("12345678")
-    child.expect(r"turingos>", timeout=20)
+    child.expect(r"root@[\w.-]+:~# ", timeout=20)
 
     child.sendline("run rom/tcpecho")
     child.expect(r"TCP echo server (started|already)", timeout=20)
-    child.expect(r"turingos>", timeout=10)
+    child.expect(r"root@[\w.-]+:~# ", timeout=10)
     echoed = tcp_probe(b"hello_tcp")
     print(f"\n[host] tcp echo got: {echoed!r}")
     if b"hello_tcp" not in echoed: fails.append("tcpecho")
@@ -66,7 +66,7 @@ try:
 
     child.sendline("run rom/udpecho")
     child.expect(r"echo server (started|already)", timeout=20)
-    child.expect(r"turingos>", timeout=10)
+    child.expect(r"root@[\w.-]+:~# ", timeout=10)
     echoed = udp_probe(b"hello_udp")
     print(f"\n[host] udp echo got: {echoed!r}")
     if b"hello_udp" not in echoed: fails.append("udpecho")

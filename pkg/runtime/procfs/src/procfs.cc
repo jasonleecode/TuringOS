@@ -21,7 +21,8 @@
 #include <l4/cxx/ref_ptr>
 #include <l4/crtn/initpriorities.h>
 #include <l4/re/env>
-#include <l4/re/mem_alloc>
+#include <l4/util/elf.h>
+#include <l4/turingos/memory_stats.h>
 #include <l4/sys/scheduler>
 #include <l4/re/namespace>
 #include <l4/re/util/cap_alloc>
@@ -59,6 +60,11 @@ static const char *const ARCH = "unknown";
 // ---------------------------------------------------------------------------
 static unsigned cpu_count()
 {
+  L4Re::System_stats::Cpu_times times{};
+  auto stats = system_stats();
+  if (stats.is_valid() && !stats->cpu_times(times) && times.online)
+    return __builtin_popcountll(times.online);
+
   l4_umword_t cpu_max = 0;
   l4_sched_cpu_set_t cs = l4_sched_cpu_set(0, 0, ~0UL);
   long r = l4_error(L4Re::Env::env()->scheduler()->info(&cpu_max, &cs));
@@ -79,16 +85,15 @@ static int gen_uptime(char *buf, int n)
 
 static int gen_meminfo(char *buf, int n)
 {
-  L4Re::Mem_alloc::Stats st{};
-  unsigned long total_kb = 0, free_kb = 0;
-  if (L4Re::Env::env()->mem_alloc()->info(st) == 0) {
-    total_kb = (unsigned long)(st.mem_limit / 1024);
-    free_kb  = (unsigned long)(st.mem_free  / 1024);
-  }
+  Memory_stats ram{};
+  if (!ram.read())
+    return snprintf(buf, n, "MemTotal:    unavailable\nMemFree:     unavailable\n");
   return snprintf(buf, n,
                   "MemTotal:    %8lu kB\n"
-                  "MemFree:     %8lu kB\n",
-                  total_kb, free_kb);
+                  "MemFree:     %8lu kB\n"
+                  "MemUsed:     %8lu kB\n"
+                  "MemReserved: %8lu kB\n",
+                  ram.total_kib, ram.free_kib, ram.used_kib(), ram.reserved_kib);
 }
 
 static int gen_version(char *buf, int n)
@@ -479,11 +484,80 @@ static const Gen_node sys_nodes[] = {
   { "version",    gen_version    },
 };
 
+// /bin and /lib are read-only views of this task's ROM namespace. Resolve
+// the original dataspace, without creating a second copy of the module.
+class Rom_dir : public Be_file
+{
+  bool libraries;
+  Ref_ptr<File> listing;
+
+  int lookup(const char *name, Ref_ptr<File> *file) const
+  {
+    if (!*name || *name == '.' || strchr(name, '/')) return -ENOENT;
+    const char *so = strstr(name, ".so");
+    if (libraries != (so && (!so[3] || so[3] == '.'))) return -ENOENT;
+    char path[264];
+    if (snprintf(path, sizeof(path), "rom/%s", name) >= (int)sizeof(path))
+      return -ENAMETOOLONG;
+    int rc = L4Re::Vfs::vfs_ops->get_root()->get_entry(path, O_RDONLY, 0, file);
+    if (rc < 0) return rc;
+    ElfW(Ehdr) hdr{};
+    iovec v{&hdr, sizeof(hdr)};
+    if ((*file)->preadv(&v, 1, 0) != sizeof(hdr) || !l4util_elf_check_magic(&hdr)
+        || !l4util_elf_check_arch(&hdr)) return -ENOENT;
+    if (libraries) return hdr.e_type == ET_DYN ? 0 : -ENOENT;
+    return hdr.e_entry && (hdr.e_type == ET_EXEC || hdr.e_type == ET_DYN) ? 0 : -ENOENT;
+  }
+public:
+  explicit Rom_dir(bool lib) : libraries(lib) {}
+  int get_entry(const char *name, int flags, mode_t, Ref_ptr<File> *f) noexcept override
+  {
+    if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) return -EROFS;
+    if (*name && strcmp(name, ".")) return lookup(name, f);
+    *f = cxx::make_ref_obj<Rom_dir>(libraries);
+    return *f ? 0 : -ENOMEM;
+  }
+  int fstat(struct stat64 *b) const noexcept override
+  {
+    memset(b, 0, sizeof(*b));
+    b->st_mode = S_IFDIR | 0555;
+    return 0;
+  }
+  ssize_t getdents(char *buf, size_t size) noexcept override
+  {
+    if (!listing) {
+      int rc = L4Re::Vfs::vfs_ops->get_root()->get_entry("rom", O_RDONLY, 0, &listing);
+      if (rc < 0) return rc;
+    }
+    for (;;) {
+      ssize_t n = listing->getdents(buf, size);
+      if (n <= 0) return n;
+      ssize_t kept = 0;
+      for (ssize_t off = 0; off < n;) {
+        auto d = reinterpret_cast<dirent64 *>(buf + off);
+        size_t len = d->d_reclen;
+        Ref_ptr<File> f;
+        if (lookup(d->d_name, &f) == 0) {
+          d->d_type = DT_REG;
+          memmove(buf + kept, d, len);
+          kept += len;
+        }
+        off += len;
+      }
+      if (kept) return kept;
+    }
+  }
+};
+
 struct Procfs_init
 {
   Procfs_init()
   {
     if (!L4Re::Vfs::vfs_ops) return;
+    if (L4Re::Env::env()->get_cap<void>("rom").is_valid()) {
+      L4Re::Vfs::vfs_ops->mount("bin", cxx::make_ref_obj<Rom_dir>(false));
+      L4Re::Vfs::vfs_ops->mount("lib", cxx::make_ref_obj<Rom_dir>(true));
+    }
     // No leading slash (see tmpfs): "proc" / "sys", not "/proc".
     Ref_ptr<File> p = cxx::make_ref_obj<Gen_dir>(
         proc_nodes, sizeof(proc_nodes) / sizeof(proc_nodes[0]));

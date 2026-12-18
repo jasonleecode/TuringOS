@@ -71,7 +71,7 @@ try:
     child.expect(r"netd: stack ready", timeout=90)
     child.expect(r"login:", timeout=60)
     child.sendline("root"); child.expect(r"[Pp]assword:", timeout=10)
-    child.sendline("12345678"); child.expect(r"turingos>", timeout=20)
+    child.sendline("12345678"); child.expect(r"root@[\w.-]+:~# ", timeout=20)
     pager_error = r"Pager of [0-9a-fA-F]+ is invalid"
 
     def expect_clean(pattern):
@@ -104,7 +104,7 @@ try:
     if not tn.expect("Welcome, root!"): raise SystemExit("login over telnet failed")
     if b"12345678" in tn.last_match: raise SystemExit("password echoed by remote console")
     print("[telnet] logged in over telnet")
-    if not tn.expect("turingos>"): raise SystemExit("no shell prompt")
+    if not tn.expect("root@turingos:~# "): raise SystemExit("no shell prompt")
     tn.send("uname\r\n")
     if not tn.expect("TuringOS  Fiasco/L4Re  armv7"):
         print("\n[telnet] buffer:", tn.buf[-400:]); raise SystemExit("command output not seen over telnet")

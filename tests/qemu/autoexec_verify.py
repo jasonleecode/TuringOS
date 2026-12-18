@@ -19,7 +19,7 @@ try:
     child.expect(r"netd: stack ready", timeout=90)
     child.expect(r"login:", timeout=60); child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10); child.sendline("12345678")
-    child.expect(r"turingos>", timeout=20)
+    child.expect(r"root@[\w.-]+:~# ", timeout=20)
 
     # bare 'ifconfig' must auto-exec rom/ifconfig (netd-backed)
     child.sendline("ifconfig")
@@ -29,7 +29,7 @@ try:
         print("\n[check] bare 'ifconfig' auto-exec OK")
     except pexpect.TIMEOUT:
         fails.append("ifconfig auto-exec")
-    child.expect(r"turingos>", timeout=10)
+    child.expect(r"root@[\w.-]+:~# ", timeout=10)
 
     # a typo still reports command not found
     child.sendline("nosuchcmd123")

@@ -102,11 +102,11 @@ try:
     child.expect(r"netd: stack ready", timeout=90)
     child.expect(r"login:", timeout=60)
     child.sendline("root"); child.expect(r"[Pp]assword:", timeout=10)
-    child.sendline("12345678"); child.expect(r"turingos>", timeout=20)
+    child.sendline("12345678"); child.expect(r"root@[\w.-]+:~# ", timeout=20)
 
     child.sendline("run rom/mqtt pub 10.0.2.2 turingos/test hello_mqtt")
     child.expect(r"published to 'turingos/test'", timeout=25)
-    child.expect(r"turingos>", timeout=10)
+    child.expect(r"root@[\w.-]+:~# ", timeout=10)
     time.sleep(1)
     if ("turingos/test", "hello_mqtt") in published:
         print("\n[check] mqtt pub OK (broker received it)")

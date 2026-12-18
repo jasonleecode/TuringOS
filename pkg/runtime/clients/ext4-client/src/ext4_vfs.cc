@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <sys/stat.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 
 // --------------------------------------------------------------------------
@@ -215,23 +216,35 @@ class Shared_dir : public L4Re::Vfs::Be_file {
   char prefix[256]{};
   L4::Cap<Ext4_dir_ops> ns;
   Ref listing;
+  bool home_root;
+
+  // The original disk stored users' files at its root, alongside system
+  // data. Keep those paths readable while listing system entries separately.
+  static bool system_entry(const char *name) {
+    for (auto reserved : {"etc", "apps", "data", "syslog.txt", "lost+found",
+                          "root", "mnt", "opt", "var"})
+      if (!strcmp(name, reserved)) return true;
+    return false;
+  }
 
   bool path(const char *name,char (&out)[256]) const {
     int n=snprintf(out,sizeof(out),"%s%s%s",prefix,*prefix?"/":"",name);
     return n>=0 && static_cast<size_t>(n)<sizeof(out);
   }
   int remove(const char *name,bool directory) {
+    if (!*name) return -EBUSY;
     char p[256];
     if (!path(name,p)) return -ENAMETOOLONG;
     return ns->ext_remove({strlen(p),p},directory);
   }
 public:
-  Shared_dir(const char *mount,const char *relative,L4::Cap<Ext4_dir_ops> cap)
-    : mount_name(mount),ns(cap) { strcpy(prefix,relative); }
+  Shared_dir(const char *mount,const char *relative,L4::Cap<Ext4_dir_ops> cap, bool home=false)
+    : mount_name(mount),ns(cap),home_root(home) { strcpy(prefix,relative); }
   int fstat(struct stat64 *b) const noexcept override {
     memset(b,0,sizeof(*b)); b->st_mode=S_IFDIR|0755; return 0;
   }
   int mkdir(const char *name,mode_t) noexcept override {
+    if (!*name) return -EBUSY;
     char p[256];
     if (!path(name,p)) return -ENAMETOOLONG;
     return ns->ext_mkdir({strlen(p),p});
@@ -245,11 +258,25 @@ public:
       int r=L4Re::Vfs::vfs_ops->get_root()->get_entry(raw,O_RDONLY,0,&listing);
       if (r<0) return r;
     }
-    return listing->getdents(buf,size);
+    for (;;) {
+      ssize_t n = listing->getdents(buf, size);
+      if (!home_root || n <= 0) return n;
+      ssize_t kept = 0;
+      for (ssize_t off = 0; off < n;) {
+        auto d = reinterpret_cast<dirent64 *>(buf + off);
+        size_t len = d->d_reclen;
+        if (!system_entry(d->d_name)) {
+          memmove(buf + kept, d, len);
+          kept += len;
+        }
+        off += len;
+      }
+      if (kept) return kept;
+    }
   }
   int get_entry(const char *name,int flags,mode_t,Ref *result) noexcept override {
     if (!*name || !strcmp(name,".")) {
-      *result=cxx::make_ref_obj<Shared_dir>(mount_name,prefix,ns);
+      *result=cxx::make_ref_obj<Shared_dir>(mount_name,prefix,ns,home_root);
       return *result ? 0 : -ENOMEM;
     }
     char p[256];
@@ -282,9 +309,16 @@ struct Ext4_vfs_init
   {
     auto ptr = cxx::ref_ptr(&ext4_file_factory);
     L4Re::Vfs::vfs_ops->register_file_factory(ptr);
-    for (auto name : {"ext4","tmp","data"}) {
+    for (auto name : {"ext4","tmp","run","data"}) {
       auto ns=L4Re::Env::env()->get_cap<Ext4_dir_ops>(name);
-      if (ns.is_valid()) L4Re::Vfs::vfs_ops->mount(name,cxx::make_ref_obj<Shared_dir>(name,"",ns));
+      if (!ns.is_valid()) continue;
+      // Use the original namespace name for .dirinfo, even for subtrees.
+      if (!strcmp(name, "ext4")) {
+        for (auto dir : {"etc", "mnt", "opt", "root", "var"})
+          L4Re::Vfs::vfs_ops->mount(dir, cxx::make_ref_obj<Shared_dir>(name,dir,ns));
+        L4Re::Vfs::vfs_ops->mount("home", cxx::make_ref_obj<Shared_dir>(name,"",ns,true));
+      }
+      L4Re::Vfs::vfs_ops->mount(name,cxx::make_ref_obj<Shared_dir>(name,"",ns));
     }
     ptr.release(); // prevent deletion of the static object
   }

@@ -14,9 +14,11 @@ ENTRY=native-shell ./build.sh --board virt all
 启动器默认使用两颗 Cortex-A15、48 MiB 内存、800×600 ramfb、GTK、虚拟键盘和触控板。三个 `control-*` 入口使用 64 MiB，为控制服务、桌面和多级管道同时运行预留内核内存。串口连接启动命令所在的终端。图形窗口在桌面程序运行前可能没有内容。
 
 1. 在终端的 `login:` 提示后输入用户名。首次创建的开发盘使用 `root` 和 `12345678`。
-2. 登录后在 `turingos>` 输入 `run lvgl-desktop &`。出现 `lvgl-desktop: UI loop running` 表示程序已进入图形事件循环。
+2. 登录后在 `root@turingos:~#` 输入 `run lvgl-desktop &`。出现 `lvgl-desktop: UI loop running` 表示程序已进入图形事件循环。
 3. 单击图形窗口左下角的「开始」，可切换壁纸、打开应用或退出桌面。桌面和 `lvgl-demo` 共用显示与输入设备，一次运行一个。
 4. 关闭 GTK 窗口可结束本次模拟。串口模式可在启动终端按 `Ctrl+C`。启动器使用 `-serial stdio -monitor none`。
+
+开发镜像使用 `-serial_input`，串口的 `Esc` 和功能键交给 Shell 和 `htop`。单按 `Esc` 不再进入内核调试器。需要调试器快捷键时，可将对应[开发入口](../../conf/profiles/dev/modules.list)的内核选项改回 `-serial_esc` 后重新打包。
 
 ## 启动日志
 
@@ -24,8 +26,8 @@ ENTRY=native-shell ./build.sh --board virt all
 
 ```text
 [    0.614145] netd: stack ready, IP 10.0.2.15
-[    1.073474] ext4: mounted virtio-blk0 at /ext4
-[    1.100150] authd: loaded 1 credential(s) from /ext4/etc/shadow
+[    1.073474] ext4: mounted virtio-blk0 at /etc /home /mnt /opt /root /var
+[    1.100150] authd: loaded 1 credential(s) from /etc/shadow
 ```
 
 看到 `login:` 即可输入用户名。启动时 Shell 最多等待 1 秒确认驱动和服务状态。若出现 `startup not confirmed`，可用同一镜像重新启动并查看模块地址、内存映射、VirtIO 队列和驱动加载细节。
@@ -57,7 +59,7 @@ ENTRY=native-shell ./build.sh --board virt all
 
 默认开发盘为 `build/virt_disk.img`，首次启动创建 100 MiB 的 raw ext4 镜像。`--disk 512M` 仅在新建磁盘时指定容量。`--disk-image PATH` 选择已有的非空 raw 镜像。使用 `--no-disk` 会使依赖盘内凭据的登录不可用。
 
-已有磁盘使用 `/ext4/etc/shadow`。缺少凭据时，`authd` 会拒绝登录。确需重新初始化开发盘时，先关闭使用该盘的 QEMU 并备份磁盘。下列命令会替换盘内的 shadow 文件。
+已有磁盘使用 `/etc/shadow`。缺少凭据时，`authd` 会拒绝登录。确需重新初始化开发盘时，先关闭使用该盘的 QEMU 并备份磁盘。下列命令会替换盘内的 shadow 文件。
 
 ```sh
 tools/run/seed_auth.sh --disk build/virt_disk.img

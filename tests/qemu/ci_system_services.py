@@ -13,6 +13,7 @@ import pexpect
 from artifacts import identity, image
 
 ROOT = Path(__file__).resolve().parents[2]
+PROMPT = r"root@turingos:[^\r\n\x1b]*# \x1b\[K"
 
 
 def prepare(work):
@@ -47,7 +48,7 @@ def snapshot(child, cpu):
         child.expect(r"(-?\d+)")
         if int(child.match[1]):
             raise RuntimeError(f"rtstat failed\n{line[-900:]}")
-        child.expect_exact("turingos>")
+        child.expect(PROMPT)
         match = pattern.search(line)
         if match:
             break
@@ -81,6 +82,35 @@ def interval(label, start, end, minimum):
           f"boot_max_ns={end[2]}", flush=True)
 
 
+def monitor(child, command, total_kib):
+    child.sendline(command)
+    child.expect_exact("TuringOS htop")
+    child.expect_exact("Quit (q)")
+    frame = re.sub(r"\x1b\[[0-9;]*[Hm]", "", child.before)
+    mem = re.search(r"(\d+)/(\d+) KiB\]", frame)
+    free = re.search(r"(\d+) KiB free", frame)
+    boot = re.search(r"(\d+) KiB reserved", frame)
+    if not (mem and free and boot and int(mem[2]) == total_kib
+            and 0 < int(boot[1]) <= int(mem[1]) < total_kib
+            and int(mem[1]) + int(free[1]) == total_kib
+            and "2 CPUs:" in frame and "CPU0" in frame and "CPU1" in frame
+            and "/4096 KiB" in frame and "native_shell" in frame):
+        raise RuntimeError(f"invalid monitor summary: {frame[:900]}")
+    if command == "htop":
+        child.send("\x1b[17~")  # F6
+        child.expect_exact("Sort: Time")
+        child.send("/native")
+        child.expect_exact("Filter: native_")
+        child.send("\x1b")  # The kernel must pass Esc through to the TUI.
+        child.expect_exact("Quit (q)")
+        child.send("\x1b[21~")  # F10
+    else:
+        child.send("q")
+    child.expect(PROMPT)
+    print(f"PASS {command} RAM {mem[1]}/{mem[2]} KiB, {free[1]} free", flush=True)
+    return int(mem[1])
+
+
 def boot(work, disk, kernel, cpu, second=False):
     control = cpu is not None
     display = ["-device", "ramfb", "-fw_cfg", "name=opt/org.l4re/fb_res,string=800x600",
@@ -104,7 +134,7 @@ def boot(work, disk, kernel, cpu, second=False):
         child.sendline(line)
         for pattern in patterns:
             child.expect(pattern)
-        child.expect_exact("turingos>")
+        child.expect(PROMPT)
         print("PASS", line, flush=True)
 
     with (work / "serial.log").open("a") as log:
@@ -138,11 +168,29 @@ def boot(work, disk, kernel, cpu, second=False):
             child.sendline("ot" if second else "root")
             child.expect_exact("Password:")
             child.sendline("12345678")
-            child.expect_exact("turingos>")
+            child.expect_exact("root@turingos:~# \x1b[K")
+            if "12345678" in child.before:
+                raise RuntimeError("serial console echoed the password")
             print("PASS uninterrupted serial login", flush=True)
+            for ending in ("\r", "\n", "\r\n"):
+                child.send(ending)
+                child.expect(PROMPT)
+                if child.before.replace("\r", "") != "\n":
+                    raise RuntimeError(f"unexpected Enter output: {child.before!r}")
+                child.send("ls /" + ending)
+                child.expect(PROMPT)
+                lines = child.before.replace("\r", "").split("\n")
+                if len(lines) != 4 or "bin" not in lines[1] or "home" not in lines[2] or lines[3]:
+                    raise RuntimeError(f"unexpected ls spacing: {child.before!r}")
+            print("PASS one newline per CR, LF and CRLF", flush=True)
             if control:
                 start = snapshot(child, cpu)
             if second:
+                command("cat /run/session", "No such file")
+                command("cat ~/saved", r"\| persistent")
+                command("cat /home/work/note", r"\| saved")
+                command("rm /home/work/note")
+                command("cat /ext4/work/note", "No such file")
                 command("run app run calc", r"run: task exited with code: 7")
                 command("app install calc v2 /ext4/nine.wasm", "installed calc v2")
                 digest = hashlib.sha256((work / "nine.wasm").read_bytes()).hexdigest()
@@ -153,6 +201,39 @@ def boot(work, disk, kernel, cpu, second=False):
                 if control:
                     interval("reboot", start, snapshot(child, cpu), 1)
                 return
+            total_kib = (64 if control else 48) * 1024
+            used = monitor(child, "htop", total_kib)
+            command("cat /proc/meminfo", rf"MemTotal:\s+{total_kib} kB", r"MemUsed:\s+\d+ kB")
+            command("ls /", r"\bbin\s+etc\s+lib\s+opt\s+rom\s+run\s+sys\s+var\s+"
+                            r"dev\s+home\s+mnt\s+proc\s+root\s+svc\s+tmp\b")
+            command("pwd", r"/root\r")
+            command("echo $USER $HOME $PATH", r"\| root /root /bin:/rom")
+            child.sendline("ls /home")
+            child.expect(PROMPT)
+            if re.search(r"\b(lixiang|apps|data|etc|syslog\.txt|lost\+found)\b", child.before):
+                raise RuntimeError(f"unexpected home contents: {child.before!r}")
+            command("/bin/cat /etc/hostname", r"\| turingos")
+            command("cd /etc")
+            command("ls", r"hostname\s+network\s+passwd\s+shadow")
+            command("cd ~")
+            command("echo persistent >saved")
+            command("cd /")
+            command("cd")
+            command("cat saved", r"\| persistent")
+            command("echo volatile >/run/session")
+            command("cat /run/session", r"\| volatile")
+            command("cat /tmp/session", "No such file")
+            command("cat /tmp/../run/session", "Invalid argument")
+            command("ls /var", r"cache\s+lib\s+log")
+            command("ls /opt", r"\bapps\b")
+            command("mkdir /home/work")
+            command("cd /home/work")
+            command("echo saved >note")
+            command("cat note", r"\| saved")
+            command("cd ..")
+            command("pwd", r"/home\r")
+            command("cd /")
+            command("cat /ext4/work/note", r"\| saved")
             if control:
                 command("run rtstat --orphan", "RT_DEVFS exit without close", "run: task exited with code: 0")
                 command("run rtstat --device", r"RT_DEVFS PASS c100=2[45]\d\d instance=\d+ skipped=[1-9]\d* "
@@ -169,6 +250,8 @@ def boot(work, disk, kernel, cpu, second=False):
                 loaded_before_desktop = loaded
                 loaded = snapshot(child, cpu)
                 interval("desktop", loaded_before_desktop, loaded, 10)
+                if monitor(child, "top", total_kib) <= used:
+                    raise RuntimeError("desktop allocations missing from physical RAM")
             command("temp", r"[0-9]+\.[0-9]+ °C")
             if control:
                 child.sendline("run rtstat --watch &")
@@ -198,7 +281,7 @@ def boot(work, disk, kernel, cpu, second=False):
             command("echo '|' | cat", r"\| \|")
             command("echo two >>/tmp/first")
             command("cat </tmp/first|cat", r"\| pipe one", r"\| two")
-            command("cat /ext4/large.txt | cat >/ext4/copy.txt")
+            command("cat /home/large.txt | cat >/home/copy.txt")
             child.sendline("run netcat 10.0.2.100 9001 slow &")
             child.expect_exact("netcat: sent 4 bytes to 10.0.2.100:9001")
             t = time.monotonic()
@@ -217,7 +300,7 @@ def boot(work, disk, kernel, cpu, second=False):
                     or worst > int(os.getenv("PIPE_MAX_NS", 100_000_000))
                     or not 0 <= client_cpu_us <= int(os.getenv("PIPE_MAX_CPU_US", 500000))):
                 raise RuntimeError("pipe performance gate failed")
-            child.expect_exact("turingos>")
+            child.expect(PROMPT)
             command("exectest --limits", "LIMITS PASS cpu=0 memory=12MiB oversized=denied")
             command("exectest --caps", "netd=0 data=0 ext4=0 tmp=0 authd=0 rt_status=0 control=0 "
                     "rt_temp=0 rt_sensor=0 reset_temp=0")
@@ -225,9 +308,11 @@ def boot(work, disk, kernel, cpu, second=False):
             command("run app run logger --caps /data/log", "netd=0 data=1 ext4=0 tmp=0 authd=0",
                     r"run: task exited with code: 0")
             command("run app run logger --caps /ext4/private.txt", r"run: task exited with code: 1")
-            command("cat /ext4/data/log", r"\| application data")
-            command("run wasm-run /ext4/seven.wasm", r"run: task exited with code: 7")
-            command("app install calc v1 /ext4/seven.wasm", "installed calc v1")
+            command("run app run logger --caps /home/private.txt", r"run: task exited with code: 1")
+            command("run app run logger --caps /var/lib/log", r"run: task exited with code: 1")
+            command("cat /var/lib/log", r"\| application data")
+            command("run wasm-run /home/seven.wasm", r"run: task exited with code: 7")
+            command("app install calc v1 /home/seven.wasm", "installed calc v1")
             command("app install calc v2 /ext4/nine.wasm", "installed calc v2")
             command("run app run calc", r"run: task exited with code: 9")
             command("run app install calc bad /ext4/seven.wasm sha256=abc", "checksum mismatch",

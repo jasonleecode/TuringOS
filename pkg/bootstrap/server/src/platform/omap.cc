@@ -98,6 +98,37 @@ class Platform_arm_omap : public Platform_single_region_ram<Platform_arm>
     set_stdio_uart(&_uart);
   }
 
+#ifdef PLATFORM_TYPE_omap3_am33xx
+  void init_regions() override
+  {
+    Platform_arm::init_regions();
+    // The packaged IO descriptor selects exactly one controller. Configure
+    // its pads here, before dropping privilege. RT images contain neither
+    // descriptor and retain their original pin assignments.
+    for (unsigned i = 0; i < num_modules(); ++i) {
+      auto name = module(i, false).cmdline;
+      if (!name) continue;
+      constexpr unsigned Control = 0x44e10000;
+      constexpr unsigned Input_pullup = 0x30;
+      if (!strcmp(name, "bbb-emmc.io")) {
+        am33xx_clk_enable(Am33xx_cm_per_base, 0xf4);
+        // MMC1 in 1-bit mode: GPMC_AD0, GPMC_CSN1 and GPMC_CSN2.
+        am33xx_write32(Control + 0x800, Input_pullup | 1);
+        am33xx_write32(Control + 0x880, Input_pullup | 2);
+        am33xx_write32(Control + 0x884, Input_pullup | 2);
+        break;
+      }
+      if (!strcmp(name, "bbb-sd.io")) {
+        am33xx_clk_enable(Am33xx_cm_per_base, 0x3c);
+        // Dedicated MMC0_DAT3..0, CLK and CMD, including DAT3 pull-up.
+        for (unsigned pad = 0x8f0; pad <= 0x904; pad += 4)
+          am33xx_write32(Control + pad, Input_pullup);
+        break;
+      }
+    }
+  }
+#endif
+
   bool arm_switch_to_hyp() override
   {
     register l4_umword_t f asm("r12") = 0x102;

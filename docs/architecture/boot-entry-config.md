@@ -22,7 +22,8 @@ TuringOS 使用 L4Re 的 `modules.list` 机制管理启动项。virt 的开发�
 | `native-shell` | QEMU virt 开发系统 |
 | `control-demo`、`control-shared` | [双核 virt 同时运行控制任务与开发系统](architecture.md)，控制线程分别使用 CPU 1 和 CPU 0，支持 `run rtstat` |
 | `control-recovery` | [整机故障注入](rt-validation.md#整机故障注入)，驱动会自动退出两次，双核 virt |
-| `bbb-native-shell` | BBB 串口系统，shell 仅获得认证和 RTC 服务 |
+| `bbb-native-shell` | BBB 串口系统，默认使用板载 eMMC 的 [TURINGDATA 分区](../boards/beaglebone_black.md#持久化数据分区)，登录凭据在 ROM 中 |
+| `bbb-sd-shell` | BBB 串口系统，使用 microSD 上的 TURINGDATA 分区，保留相同的 RTC、认证和日志服务 |
 | `rt-check` | virt 锁超时、池耗尽和周期唤醒检查 |
 | `rt-loop` | virt 控制进程、定时输入进程和后台负载 |
 | `rt-policy` | [同核优先级继承、采样预算与 IRQ 路由](rt-policy.md)，双核 virt |

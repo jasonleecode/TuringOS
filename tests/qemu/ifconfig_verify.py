@@ -27,7 +27,7 @@ try:
     child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10)
     child.sendline("12345678")
-    child.expect(r"turingos>", timeout=20)
+    child.expect(r"root@[\w.-]+:~# ", timeout=20)
 
     child.sendline("run rom/ifconfig")
     # netd formats the listing; expect the inet line + an ether line.

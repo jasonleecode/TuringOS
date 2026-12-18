@@ -82,6 +82,34 @@ static void cache_subns(Ext4_namespace *ns)
 
 } // namespace
 
+// Present the original disk's application store, data namespace and log at
+// their system paths. This keeps existing disks and older images interoperable.
+// Never redirect subpaths of the restricted /data, /tmp or /run namespaces.
+struct Disk_alias {
+  const char *parent, *name, *target;
+  char type;
+};
+static constexpr Disk_alias aliases[] = {
+  {"/opt", "apps", "/apps", 'd'},
+  {"/var", "lib", "/data", 'd'},
+  {"/var/log", "syslog", "/syslog.txt", 'f'},
+};
+
+static const Disk_alias *child_alias(const char *dir)
+{
+  for (auto &alias : aliases)
+    if (!strcmp(dir, alias.parent)
+        && ext4_inode_exist(alias.target, alias.type == 'd' ? EXT4_DE_DIR : EXT4_DE_REG_FILE) == EOK)
+      return &alias;
+  return nullptr;
+}
+
+static bool alias_entry(const Disk_alias *alias, const ext4_direntry *entry)
+{
+  return alias && strlen(alias->name) == entry->name_length
+         && !memcmp(alias->name, entry->name, entry->name_length);
+}
+
 // Build a ".dirinfo" Dataspace for `dir_path` (absolute lwext4 path, e.g. "/" or "/subdir").
 // The DS contains lines of the form  "<name-length>:<name>\n".
 // Returns L4_EOK and sets snd_cap on success.
@@ -93,7 +121,8 @@ make_dirinfo(const char *dir_path, L4::Ipc::Snd_fpage &snd_cap)
     return -L4_ENOENT;
 
   // First pass: calculate required buffer size.
-  size_t buf_needed = 0;
+  auto alias = child_alias(dir_path);
+  size_t buf_needed = alias ? 6 + strlen(alias->name) : 0;
   const ext4_direntry *de;
   while ((de = ext4_dir_entry_next(&dir)) != nullptr)
     {
@@ -132,13 +161,15 @@ make_dirinfo(const char *dir_path, L4::Ipc::Snd_fpage &snd_cap)
   // Second pass: write the dirinfo lines.
   char *p   = reinterpret_cast<char *>(addr);
   char *end = p + ds_size;
+  if (alias)
+    p += snprintf(p, ds_size, "%u:%s%c\n", (unsigned)strlen(alias->name), alias->name, alias->type);
 
   if (ext4_dir_open(&dir, dir_path) == EOK)
     {
       while ((de = ext4_dir_entry_next(&dir)) != nullptr)
         {
           unsigned n = de->name_length;
-          if (n == 0) continue;
+          if (n == 0 || alias_entry(alias, de)) continue;
           if (n == 1 && de->name[0] == '.') continue;
           if (n == 2 && de->name[0] == '.' && de->name[1] == '.') continue;
 
@@ -187,7 +218,20 @@ bool Ext4_namespace::build_path(char *out, size_t size, const char *name, size_t
     start = i + 1;
   }
   int len = snprintf(out, size, "%s/%.*s", strcmp(_prefix, "/") ? _prefix : "", (int)n, name);
-  return len >= 0 && (size_t)len < size && len < 256;
+  if (len < 0 || (size_t)len >= size || len >= 256) return false;
+  for (auto &a : aliases) {
+    size_t parent = strlen(a.parent), leaf = strlen(a.name);
+    if (strncmp(out, a.parent, parent) || out[parent] != '/'
+        || strncmp(out + parent + 1, a.name, leaf)) continue;
+    const char *rest = out + parent + 1 + leaf;
+    if (*rest && *rest != '/') continue;
+    // All three backing paths are shorter than the corresponding alias.
+    size_t target = strlen(a.target);
+    memmove(out + target, rest, strlen(rest) + 1);
+    memcpy(out, a.target, target);
+    break;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +425,9 @@ long Ext4_namespace::op_ext_remove(Ext4_dir_ops::Rights,
   if (!build_path(path,sizeof(path),name.data,name.length)) return -EINVAL;
   int rc;
   if (directory) {
+    // Exported subtrees must outlive clients holding their namespace caps.
+    for (auto &a : aliases)
+      if (a.type == 'd' && !strcmp(path, a.target)) return -EBUSY;
     ext4_dir dir;
     rc = ext4_dir_open(&dir,path);
     if (rc != EOK) return -rc;

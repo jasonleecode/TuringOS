@@ -27,7 +27,7 @@ ENTRY=native-shell ./build.sh --board virt all
 ```
 
 1. 在**启动 QEMU 的终端**等待 `login:`。新建的开发盘使用 `root` 和 `12345678`。已有磁盘使用盘内凭据。
-2. 在 `turingos>` 后输入以下命令。末尾的 `&` 让 Shell 保持可用。
+2. 在 `root@turingos:~#` 后输入以下命令。末尾的 `&` 让 Shell 保持可用。
 
    ```sh
    run lvgl-desktop &
@@ -75,7 +75,7 @@ ENTRY=control-demo ./build.sh --board virt all
 |---|---|---|---|
 | QEMU ARM virt，Cortex-A15 | `virt` | `native-shell` | [GTK、VNC 或串口](docs/boards/qemu_setup.md) |
 | Raspberry Pi 4B，AArch64 | `rpi4` | `rpi4-native-shell` | `./run_qemu.sh --board rpi4 --check` 检查 ELF，模拟器需要 `raspi4b` 机型 |
-| BeagleBone Black，AM335x | `bbb` | `bbb-native-shell` | [构建](docs/boards/beaglebone_black.md) · [实时内核与硬件验收](docs/boards/bbb-rt.md)，仅真机运行 |
+| BeagleBone Black，AM335x | `bbb` | `bbb-native-shell`（eMMC）、`bbb-sd-shell`（microSD） | [构建与持久化分区](docs/boards/beaglebone_black.md) · [实时内核与硬件验收](docs/boards/bbb-rt.md)，仅真机运行 |
 | i.MX6UL，Cortex-A7 | `imx6ul` | `imx6ul-native-shell` | `./run_qemu_imx6ul.sh`，QEMU 机型为 `mcimx6ul-evk` |
 
 `./build.sh` 省略板型时默认选择 `rpi4`。ARMv7 使用 `arm-linux-gnueabihf-` 或脚本检测到的 Arm GNU 12.3 工具链。AArch64 优先使用 `aarch64-elf-`，也支持 `aarch64-linux-gnu-`。可用 `CROSS_COMPILE` 指定其他工具链前缀。BBB 和 RPi4 需要在打包前准备[串口登录凭据](docs/architecture/boot-entry-config.md)。这三种实体板的默认入口均未接入物理 HDMI 显示。

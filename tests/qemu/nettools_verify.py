@@ -27,7 +27,7 @@ try:
     child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10)
     child.sendline("12345678")
-    child.expect(r"turingos>", timeout=20)
+    child.expect(r"root@[\w.-]+:~# ", timeout=20)
 
     # nslookup: 10.0.2.3 is the slirp DNS; resolving the gateway literal works.
     child.sendline("run rom/nslookup 10.0.2.2")
@@ -36,7 +36,7 @@ try:
         print("\n[check] nslookup OK")
     except pexpect.TIMEOUT:
         fails.append("nslookup")
-    child.expect(r"turingos>", timeout=15)
+    child.expect(r"root@[\w.-]+:~# ", timeout=15)
 
     # ping the QEMU gateway.
     child.sendline("run rom/ping 10.0.2.2 -c 2")
@@ -46,7 +46,7 @@ try:
         print("\n[check] ping OK")
     except pexpect.TIMEOUT:
         fails.append("ping")
-    child.expect(r"turingos>", timeout=15)
+    child.expect(r"root@[\w.-]+:~# ", timeout=15)
 
     # dhcp renew.
     child.sendline("run rom/dhcp")
@@ -55,7 +55,7 @@ try:
         print("\n[check] dhcp OK")
     except pexpect.TIMEOUT:
         fails.append("dhcp")
-    child.expect(r"turingos>", timeout=15)
+    child.expect(r"root@[\w.-]+:~# ", timeout=15)
 
     if fails:
         print(f"\n\n=== RESULT: FAIL — {', '.join(fails)} ===")

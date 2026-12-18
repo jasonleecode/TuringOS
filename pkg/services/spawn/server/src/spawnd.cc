@@ -226,6 +226,10 @@ Child_task *Spawnd::do_spawn(const char *path_str,
                               unsigned flags, Child_task::Console console, unsigned input,
                               unsigned output, const char *cwd)
 {
+    // /bin is the executable view of ROM. Resolve before applying the ROM
+    // profile so /bin/cat gets exactly the same grants as a bare cat.
+    if (!strncmp(path_str, "/bin/", 5) && path_str[5] && !strchr(path_str + 5, '/'))
+        path_str += 5;
     /* 1. Allocate slot (state = LOADING) under lock. */
     pthread_mutex_lock(&_mtx);
     Child_task *requester = _table.find(_caller);

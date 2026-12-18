@@ -1,7 +1,7 @@
 // Two independently checksummed records select immutable, content-addressed releases.
 // Write and read back the payload before replacing the older record.
 #include <l4/re/env>
-#include <l4/turingos/ext4_file_proto.h>
+#include <unistd.h>
 #include <l4/turingos/spawn_ipc.h>
 #include <mbedtls/sha256.h>
 #include <elf.h>
@@ -169,7 +169,7 @@ int main(int argc, char **argv)
     return 2;
   }
   auto spawn = L4Re::Env::env()->get_cap<Spawn_svr>("spawnd");
-  auto fs = L4Re::Env::env()->get_cap<Ext4_dir_ops>("ext4");
+  auto fs = L4Re::Env::env()->get_cap<void>("ext4");
   if (!spawn.is_valid() || !fs.is_valid()) {
     puts("app: application store unavailable");
     return 1;
@@ -178,10 +178,7 @@ int main(int argc, char **argv)
     puts("app: application store busy or access denied");
     return 1;
   }
-  const char dir[] = "/apps";
-  long mk = fs->ext_mkdir(L4::Ipc::Array<char const, unsigned long>(sizeof(dir) - 1, dir));
-  if (mk < 0 && mk != -L4_EEXIST) return 1;
-  std::string base = std::string("/ext4/apps/") + argv[2];
+  std::string base = std::string("/opt/apps/") + argv[2];
   Release slots[2]{};
   bool valid[] = {read_release(base, 0, slots[0]), read_release(base, 1, slots[1])};
   int active = valid[1] && (!valid[0] || slots[1].generation > slots[0].generation) ? 1 : 0;
@@ -259,8 +256,7 @@ int main(int argc, char **argv)
       return 1;
     }
     // Remove the newest selector only after verifying the previous payload.
-    std::string relative = record(base, active).substr(5);
-    if (fs->ext_unlink(L4::Ipc::Array<char const, unsigned long>(relative.size(), relative.c_str())) < 0) return 1;
+    if (unlink(record(base, active).c_str())) return 1;
     printf("rolled back %s to %s\n", argv[2], slots[next].version);
     return 0;
   }

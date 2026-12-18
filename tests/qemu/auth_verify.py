@@ -2,7 +2,7 @@
 """authd end-to-end verification (decompose-native_shell step ②).
 
 Boots the native-shell image in QEMU.  Checks that:
-  1. authd loads the salted-hash credential from /ext4/etc/shadow,
+  1. authd loads the salted-hash credential from /etc/shadow,
   2. a WRONG password is denied (authd 'auth FAIL', shell 'Login incorrect'),
   3. the CORRECT password logs in (authd 'auth OK', shell 'Welcome, root!').
 
@@ -36,7 +36,7 @@ rc = 1
 try:
     # authd must load the on-disk credential (not a built-in fallback).
     child.expect(r"authd: starting", timeout=90)
-    idx = child.expect([r"authd: loaded \d+ credential\(s\) from /ext4/etc/shadow",
+    idx = child.expect([r"authd: loaded \d+ credential\(s\) from /etc/shadow",
                         r"authd: using built-in fallback credentials"], timeout=30)
     if idx == 1:
         print("\n\n=== RESULT: FAIL — authd fell back, did not read /etc/shadow ===")
@@ -61,7 +61,7 @@ try:
     child.sendline("12345678")
     child.expect(r"authd: auth OK for 'root'", timeout=15)
     child.expect(r"Welcome, root!", timeout=10)
-    child.expect(r"turingos>", timeout=10)
+    child.expect(r"root@[\w.-]+:~# ", timeout=10)
     print("\n\n=== RESULT: PASS — authd denied wrong pass, accepted correct (via IPC) ===")
     rc = 0
 except pexpect.TIMEOUT:

@@ -2,7 +2,13 @@ PKGDIR		?= ../..
 L4DIR		?= $(PKGDIR)/../..
 
 TARGET		= ext4fs
-SRC_CC		= main.cc ram_blockdev.cc virtio_blockdev.cc ext4_ns.cc ext4_file_svr.cc
+SRC_CC		= main.cc ram_blockdev.cc ext4_ns.cc ext4_file_svr.cc
+ifeq ($(CONFIG_PLATFORM_TYPE),omap3_am33xx)
+SRC_CC += bbb_blockdev.cc
+DEFINES += -DBBB_STORAGE
+else
+SRC_CC += virtio_blockdev.cc
+endif
 
 CONTRIB   := $(SRC_DIR)/../../contrib
 

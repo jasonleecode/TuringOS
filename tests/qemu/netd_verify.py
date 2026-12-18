@@ -70,7 +70,7 @@ try:
     child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10)
     child.sendline("12345678")
-    child.expect(r"turingos>", timeout=20)
+    child.expect(r"root@[\w.-]+:~# ", timeout=20)
 
     # Run the standalone netcat program (its own process, network via netd IPC).
     child.sendline(f"run rom/netcat 10.0.2.2 {ECHO_PORT} {MSG}")

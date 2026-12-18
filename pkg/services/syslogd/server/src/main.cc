@@ -2,7 +2,7 @@
  * syslogd — centralized log daemon for TuringOS
  *
  * Receives structured log entries from all processes via IPC (Klog_svr
- * protocol 0x5900), formats them, and appends to /ext4/syslog.txt.
+ * protocol 0x5900), formats them, and appends to /var/log/syslog.
  *
  * Flush/reopen strategy: close and reopen the file every ~3 KB of
  * accumulated writes to avoid DS overflow in Ext4_file_vfs (the DS is
@@ -22,7 +22,7 @@
 
 #include <l4/turingos/klog_ipc.h>
 
-static const char     LOG_PATH[]     = "/ext4/syslog.txt";
+static const char     LOG_PATH[]     = "/var/log/syslog";
 static const unsigned REOPEN_BYTES   = 3000;
 
 /* ------------------------------------------------------------------ */

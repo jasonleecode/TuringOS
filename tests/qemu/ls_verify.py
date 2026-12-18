@@ -2,7 +2,7 @@
 """Verify the cleaned-up root listing (dev dedup + /svc + /dev nodes).
 
 Boots, logs in, and checks:
-  ls /     -> dev ext4 proc rom svc sys tmp ; exactly one 'dev'; NO loose
+  ls /     -> 15 top-level directories without trailing slashes and no loose
               service/device gate caps (authd spawnd syslogd fb input rtc)
   ls /svc  -> authd spawnd syslogd
   ls /dev  -> rtc0 input0 null zero
@@ -33,27 +33,19 @@ def clean(s):
     s = s.replace("\r", "\n").replace("\b", "")
     return s
 
-def run_ls(child, path, marker):
-    # The readline redraw echoes "turingos>" on every keystroke, so we can't
-    # expect the prompt to delimit output.  Instead bracket with an echo marker
-    # whose OUTPUT appears once after the ls output; child.before up to the
-    # marker's first (command-echo) occurrence already contains the ls output.
-    cmdline = f"ls {path}".strip()
+PROMPT = r"root@[\w.-]+:~# \x1b\[K"
+
+def run_ls(child, path):
+    # Match the empty edit line, not a prompt echoed by a partial redraw.
+    cmdline = f"ls {path}"
     child.sendline(cmdline)
-    child.sendline(f"echo {marker}")
-    child.expect(marker, timeout=15)
-    out = clean(child.before)
-    child.expect(r"turingos>", timeout=15)
-    # The redraw leaves no newline before the output, so the listing is glued
-    # onto the final "...ls <path>" echo.  Slice after the last command echo and
-    # stop at the next prompt.
-    idx = out.rfind(cmdline)
-    seg = out[idx + len(cmdline):] if idx >= 0 else out
-    cut = seg.find("turingos")
-    if cut >= 0:
-        seg = seg[:cut]
-    toks = set(t.rstrip("/") for t in seg.split() if t.strip())
-    return toks, seg
+    child.expect(PROMPT, timeout=15)
+    listing = clean(child.before).rsplit(cmdline, 1)[-1].strip()
+    names = listing.split()
+    if any(name.endswith("/") for name in names):
+        fails.append(f"trailing slash in {path}: {names}")
+    return set(names), listing
+
 
 child = pexpect.spawn(cmd, encoding="utf-8", timeout=120)
 child.logfile = sys.stdout
@@ -64,25 +56,27 @@ try:
     child.sendline("root")
     child.expect(r"[Pp]assword:", timeout=10)
     child.sendline("12345678")
-    child.expect(r"turingos>", timeout=20)
+    child.expect(PROMPT, timeout=20)
 
-    root, root_raw = run_ls(child, "/",    "Z9ROOT")
-    svc,  _        = run_ls(child, "/svc", "Z9SVC")
-    dev,  _        = run_ls(child, "/dev", "Z9DEV")
+    root, root_raw = run_ls(child, "/")
+    svc, _ = run_ls(child, "/svc")
+    dev, _ = run_ls(child, "/dev")
+    for path, expected in [("/etc", {"hostname", "network", "passwd", "shadow"}),
+                           ("/opt", {"apps"}), ("/var", {"lib", "log", "cache"}),
+                           ("/var/log", {"syslog"}), ("/bin", {"cat", "echo", "ping"}),
+                           ("/lib", {"libreadline.so"})]:
+        names, _ = run_ls(child, path)
+        if not expected.issubset(names):
+            fails.append(f"{path} missing {expected - names}")
 
     print("\n\n--- parsed root tokens:", sorted(root))
     print("--- parsed /svc tokens:", sorted(svc))
     print("--- parsed /dev tokens:", sorted(dev))
 
-    # root must have the filesystem dirs, must NOT have loose service/device caps
-    for want in ("dev", "ext4", "proc", "rom", "svc", "sys", "tmp"):
-        if want not in root: fails.append(f"root missing '{want}'")
-    for bad in ("authd", "spawnd", "syslogd", "fb", "input", "rtc"):
-        if bad in root: fails.append(f"root still shows loose cap '{bad}'")
-    # exactly one 'dev' in the root listing (dedup)
-    ndev = len(re.findall(r"\bdev\b", root_raw))
-    if ndev != 1: fails.append(f"root has {ndev} 'dev' entries (want 1)")
-
+    # Exact membership and count catch leaked service caps and duplicates.
+    expected = set("bin dev etc home lib mnt opt proc rom root run svc sys tmp var".split())
+    if root != expected or len(root_raw.split()) != len(expected):
+        fails.append(f"unexpected root listing {root_raw!r}")
     for want in ("authd", "spawnd", "syslogd"):
         if want not in svc: fails.append(f"/svc missing '{want}'")
     dev_want = ("rtc0", "input0", "null", "zero")

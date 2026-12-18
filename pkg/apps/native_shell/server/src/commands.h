@@ -73,6 +73,7 @@ extern volatile sig_atomic_t g_shell_interrupt;
 extern bool g_run_background;
 
 int kbd_try_pop();  /* non-blocking key read; -1 if empty */
+const char *shell_user();
 bool task_name_by_handle(l4_uint32_t handle, char *buf, int bufsz);
 
 bool shell_pipeline(int argc, char **argv, const bool *operators);

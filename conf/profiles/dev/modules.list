@@ -1,6 +1,6 @@
+# Keep ESC and function-key sequences available to the interactive shell.
 entry imx6ul-native-shell
-
-kernel fiasco -serial_esc
+kernel fiasco -serial_input
 roottask moe rom/imx6ul-native-shell.cfg
 module domains.lua
 module l4re
@@ -55,11 +55,13 @@ module smp-spawn-bench
 module exectest
 
 entry native-shell
+kernel fiasco -serial_input
 roottask moe rom/native-shell.cfg
 module-group virt-services
 module ds18b20-server
 
 entry control-demo
+kernel fiasco -serial_input
 moe control-demo.cfg
 module-group virt-services
 module ds18b20-server
@@ -68,6 +70,7 @@ module rt-loop
 module rtstat
 
 entry control-shared
+kernel fiasco -serial_input
 moe control-shared.cfg
 module-group virt-services
 module ds18b20-server
@@ -77,6 +80,7 @@ module rt-loop
 module rtstat
 
 entry control-recovery
+kernel fiasco -serial_input
 moe control-recovery.cfg
 module-group virt-services
 module control-demo.cfg
@@ -86,8 +90,10 @@ module[fname=ds18b20-server] ds18b20-fault
 module[fname=rtmgr] rtmgr-check
 module[fname=rt-loop] rt-loop-check
 
-entry bbb-native-shell
-moe bbb-native-shell.cfg
+group bbb-shell
+module bbb-shell.lua
+module ext4fs
+module syslogd
 module domains.lua
 module l4re
 module ned
@@ -99,7 +105,20 @@ module board-shadow
 module native_shell
 module libreadline.so
 
+entry bbb-native-shell
+kernel fiasco -serial_input
+moe bbb-native-shell.cfg
+module-group bbb-shell
+module bbb-emmc.io
+
+entry bbb-sd-shell
+kernel fiasco -serial_input
+moe bbb-sd-shell.cfg
+module-group bbb-shell
+module bbb-sd.io
+
 entry rpi4-native-shell
+kernel fiasco -serial_input
 moe rpi4-native-shell.cfg
 module domains.lua
 module l4re

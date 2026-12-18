@@ -1,6 +1,7 @@
 #include <cerrno>
 #include <dirent.h>
-#include <l4/util/elf.h>
+#include <sys/stat.h>
+#include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <l4/re/env>
 #include <l4/re/l4aux.h>
 #include <l4/sys/kip.h>
+#include <l4/sys/vcon.h>
 #include <l4/sys/semaphore>
 #include <l4/turingos/auth_ipc.h>
 #include <l4/turingos/service_probe.h>
@@ -86,6 +88,7 @@ static void *stdin_monitor(void *arg)
 {
     const bool remote = *static_cast<bool *>(arg);
     char c;
+    l4_uint64_t cr_deadline = 0;
     for (;;) {
         ssize_t n = read(STDIN_FILENO, &c, 1);
         if (n < 0 && errno == EINTR) continue;
@@ -94,6 +97,14 @@ static void *stdin_monitor(void *arg)
             // waiting for login input or a foreground command.
             if (remote && n < 0 && errno == ENODEV) _exit(0);
             break;
+        }
+        // Accept CR, LF and CRLF, including a pair split across reads.
+        bool skip = c == '\n' && cr_deadline && l4_kip_clock(l4re_kip()) < cr_deadline;
+        cr_deadline = 0;
+        if (skip) continue;
+        if (c == '\r') {
+            cr_deadline = l4_kip_clock(l4re_kip()) + 20000;
+            c = '\n';
         }
         if ((unsigned char)c == 3) {
             g_shell_interrupt = 1;
@@ -171,8 +182,19 @@ static bool auth_check(const char *user, const char *pass)
     return r == L4_EOK;
 }
 
-// The serial vcon echoes input itself. The remote console leaves echo to
-// the shell, so passwords can be masked before any bytes are sent back.
+// Disable kernel echo before accepting input. Readline and the login editor
+// own the display. Use the Vcon API directly, without the libc TCSETS stub.
+static bool setup_serial_input()
+{
+    auto log = L4Re::Env::env()->log();
+    l4_vcon_attr_t attr{};
+    if (!log.is_valid() || l4_error(l4_vcon_get_attr(log.cap(), &attr)) < 0)
+        return false;
+    attr.l_flags &= ~L4_VCON_ECHO;
+    attr.i_flags &= ~(L4_VCON_ICRNL | L4_VCON_INLCR | L4_VCON_IGNCR);
+    return l4_error(l4_vcon_set_attr(log.cap(), &attr)) >= 0;
+}
+
 static void read_login_line(char *buf, int maxlen, bool show_star, bool local_echo)
 {
     int i = 0;
@@ -202,6 +224,8 @@ static void read_login_line(char *buf, int maxlen, bool show_star, bool local_ec
 /* Username of the successfully-authenticated session (filled by do_login). */
 static char g_login_user[64] = "";
 
+const char *shell_user() { return g_login_user; }
+
 static bool do_login(bool local_echo)
 {
     char user[64], pass[64];
@@ -221,6 +245,68 @@ static bool do_login(bool local_echo)
     return false;
 }
 
+static char hostname[64] = "turingos";
+
+static void start_session()
+{
+    // Diskless boards have private RAM mounts. Create no accounts or
+    // credentials here; authentication remains the responsibility of authd.
+    if (!L4Re::Env::env()->get_cap<void>("ext4").is_valid()) {
+        for (auto dir : {"/etc/network", "/opt/apps", "/var/cache", "/var/lib", "/var/log"})
+            mkdir(dir, 0755);
+        if (FILE *f = fopen("/etc/hostname", "w")) {
+            fputs("turingos\n", f);
+            fclose(f);
+        }
+    }
+    const char valid[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_";
+    if (FILE *f = fopen("/etc/hostname", "r")) {
+        char line[sizeof(hostname) + 2];
+        if (fgets(line, sizeof(line), f)) {
+            size_t n = strcspn(line, "\r\n");
+            if (n && n < sizeof(hostname) && strspn(line, valid) == n) {
+                line[n] = 0;
+                strcpy(hostname, line);
+            }
+        }
+        fclose(f);
+    }
+
+    char home[80] = "/root";
+    if (strcmp(g_login_user, "root")) {
+        strcpy(home, "/home");
+        if (*g_login_user && *g_login_user != '.' && !g_login_user[strspn(g_login_user, valid)]) {
+            snprintf(home, sizeof(home), "/home/%s", g_login_user);
+            if (mkdir(home, 0700) && errno != EEXIST) strcpy(home, "/home");
+        }
+    }
+    struct stat st;
+    if (stat(home, &st) || !S_ISDIR(st.st_mode) || chdir(home)) {
+        printf("shell: cannot enter %s, using /\n", home);
+        strcpy(home, "/");
+        chdir(home);
+    }
+    setenv("USER", g_login_user, 1);
+    setenv("HOME", home, 1);
+    setenv("PWD", home, 1);
+    setenv("PATH", "/bin:/rom", 1);
+}
+
+static const char *session_prompt()
+{
+    static char prompt[440];
+    char cwd[256];
+    if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, "?");
+    const char *home = getenv("HOME");
+    size_t n = home ? strlen(home) : 0;
+    bool local = n > 1 && !strncmp(home, cwd, n) && (!cwd[n] || cwd[n] == '/');
+    snprintf(prompt, sizeof(prompt), "%s@%s:%s%s%c ", g_login_user, hostname,
+             local ? "~" : "", local ? cwd + n : cwd, !strcmp(g_login_user, "root") ? '#' : '$');
+    for (char *p = prompt; *p; ++p)
+        if ((unsigned char)*p < 32 || *p == 127) *p = '?';
+    return prompt;
+}
+
 /* ---- Parse line into argv ---- */
 static int parse_line(char *line, char **argv, bool *operators, int max_args)
 {
@@ -230,42 +316,57 @@ static int parse_line(char *line, char **argv, bool *operators, int max_args)
     char *p   = line;
     int   argc = 0;
 
+    auto space = [](char c) { return c == ' ' || c == '\t'; };
+    auto separator = [&](char c) { return !c || space(c) || strchr("|&<>", c); };
+    auto append = [&](const char *data, size_t n) {
+        if (n > sizeof(buf) - size_t(out - buf)) return false;
+        memcpy(out, data, n);
+        out += n;
+        return true;
+    };
     while (*p && argc < max_args - 1) {
-        while (*p == ' ' || *p == '\t') p++;
+        while (space(*p)) ++p;
         if (!*p) break;
-
-        operators[argc] = strchr("|&<>",*p) != nullptr;
+        operators[argc] = strchr("|&<>", *p) != nullptr;
         argv[argc++] = out;
-        if (operators[argc-1]) {
-            char op=*p++;
-            *out++=op;
-            if (op=='>' && *p=='>') *out++=*p++;
-            *out++=0;
-            continue;
-        }
-
-        while (*p && *p != ' ' && *p != '\t' && !strchr("|&<>",*p)) {
-            if (*p == '\'') {
-                for (++p; *p && *p != '\''; ) *out++ = *p++;
-                if (*p) p++;
-            } else if (*p == '"') {
-                for (++p; *p && *p != '"'; ) {
-                    if (*p == '\\' && *(p + 1)) p++;
-                    *out++ = *p++;
+        if (operators[argc - 1]) {
+            size_t n = *p == '>' && p[1] == '>' ? 2 : 1;
+            if (!append(p, n)) goto overflow;
+            p += n;
+        } else {
+            if (*p == '~' && (p[1] == '/' || separator(p[1]))) {
+                auto home = getenv("HOME");
+                if (home && !append(home, strlen(home))) goto overflow;
+                ++p;
+            }
+            char quote = 0;
+            while (*p && (quote || !separator(*p))) {
+                if (quote && *p == quote) { quote = 0; ++p; continue; }
+                if (!quote && (*p == '\'' || *p == '"')) { quote = *p++; continue; }
+                if (quote != '\'' && *p == '$') {
+                    size_t n = strspn(p + 1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+                    if (n) {
+                        char saved = p[n + 1];
+                        p[n + 1] = 0;
+                        auto value = getenv(p + 1);
+                        p[n + 1] = saved;
+                        if (value && !append(value, strlen(value))) goto overflow;
+                        p += n + 1;
+                        continue;
+                    }
                 }
-                if (*p) p++;
-            } else if (*p == '\\' && *(p + 1)) {
-                p++;
-                *out++ = *p++;
-            } else {
-                *out++ = *p++;
+                if (quote != '\'' && *p == '\\' && p[1]) ++p;
+                if (!append(p++, 1)) goto overflow;
             }
         }
-        *out++ = '\0';
+        if (!append("", 1)) goto overflow;
     }
     if (*p) { puts("shell: too many arguments"); return 0; }
     argv[argc] = nullptr;
     return argc;
+overflow:
+    puts("shell: expanded line too long");
+    return 0;
 }
 
 // Enumerate the binaries in this image for both help and readline completion.
@@ -274,23 +375,14 @@ char *next_rom_program(const char *prefix, bool first)
     static DIR *dir;
     if (first) {
         if (dir) closedir(dir);
-        dir = L4Re::Env::env()->get_cap<void>("spawnd").is_valid() ? opendir("/rom") : nullptr;
+        dir = L4Re::Env::env()->get_cap<void>("spawnd").is_valid() ? opendir("/bin") : nullptr;
     }
     if (!dir) return nullptr;
     size_t length = strlen(prefix);
     while (auto entry = readdir(dir)) {
         const char *name = entry->d_name;
         if (name[0] == '.' || strncmp(name, prefix, length)) continue;
-        char path[280];
-        if (snprintf(path, sizeof(path), "/rom/%s", name) >= (int)sizeof(path)) continue;
-        FILE *f = fopen(path, "rb");
-        if (!f) continue;
-        ElfW(Ehdr) header{};
-        bool executable = fread(&header, 1, sizeof(header), f) == sizeof(header)
-                          && l4util_elf_check_magic(&header) && l4util_elf_check_arch(&header) && header.e_entry
-                          && (header.e_type == ET_EXEC || header.e_type == ET_DYN);
-        fclose(f);
-        if (executable) return strdup(name);
+        return strdup(name);
     }
     closedir(dir);
     dir = nullptr;
@@ -339,8 +431,9 @@ int main(int argc, char const* const* argv)
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    bool local_echo = argc == 2 && strcmp(argv[1], "--no-console-echo") == 0;
-    if (pthread_create(&mon, &attr, stdin_monitor, &local_echo))
+    bool remote = argc == 2 && strcmp(argv[1], "--no-console-echo") == 0;
+    bool local_echo = remote || setup_serial_input();
+    if (pthread_create(&mon, &attr, stdin_monitor, &remote))
         return 1;
     pthread_attr_destroy(&attr);
 
@@ -377,11 +470,7 @@ int main(int argc, char const* const* argv)
      * kbd ring buffer, so cooked-mode terminal setup is neither needed nor safe. */
     rl_prep_term_function        = nullptr;
     rl_deprep_term_function      = nullptr;
-    /* vcon unconditionally echoes every input char, so readline's built-in
-     * redisplay (which uses \b sequences) fights the vcon echo and leaves
-     * deleted characters visible on screen.  Replace it with a full-line
-     * redraw: \r + prompt + buffer + ANSI erase-to-EOL.  This is always
-     * correct regardless of what vcon has already echoed. */
+    // Redraw the edited line and clear any deleted suffix.
     rl_redisplay_function = []() {
         const char *prompt = rl_display_prompt ? rl_display_prompt : "";
         write(STDOUT_FILENO, "\r", 1);
@@ -392,13 +481,14 @@ int main(int argc, char const* const* argv)
             write(STDOUT_FILENO, "\b", 1);
     };
 
-    announce_shell(local_echo);
+    announce_shell(remote);
 
     printf("\nTuringOS 1.0 (ttyS0)\n\n");
     for (;;) {
         if (do_login(local_echo)) break;
         printf("Too many login failures. Try again.\n\n");
     }
+    start_session();
     klog_info(KLOG_SHELL, "login ok");
     klog_flush();
     printf("\nWelcome, %s!\n", g_login_user);
@@ -429,7 +519,7 @@ int main(int argc, char const* const* argv)
             continue;
         }
 
-        line = readline("turingos> ");
+        line = readline(session_prompt());
         g_shell_jmp_active = 0;
 
         if (!line) {
@@ -437,6 +527,10 @@ int main(int argc, char const* const* argv)
             break;
         }
 
+        if (local_echo) {
+            putchar('\n');
+            fflush(stdout);
+        }
         if (*line)
             add_history(line);
 

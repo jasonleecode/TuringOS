@@ -97,16 +97,19 @@ static inline void tb_set_size(int w, int h)
     if (h > 0 && h <= TB_MAX_H) _tb_h = h;
 }
 
+static inline void tb_invalidate()
+{
+    for (int y = 0; y < _tb_h; y++)
+        for (int x = 0; x < _tb_w; x++)
+            _tb_prev[y][x].ch = 0xFFFFFFFFu;
+}
+
 static inline int tb_init()
 {
     _tb_esc("\033[2J\033[H");   /* clear screen, cursor home */
     _tb_esc("\033[?25l");       /* hide cursor */
     memset(_tb_buf,  0, sizeof(_tb_buf));
-    memset(_tb_prev, 0, sizeof(_tb_prev));
-    /* Mark all prev cells dirty so first tb_present() does a full redraw */
-    for (int y = 0; y < TB_MAX_H; y++)
-        for (int x = 0; x < TB_MAX_W; x++)
-            _tb_prev[y][x].ch = 0xFFFFFFFFu;
+    tb_invalidate();
     _tb_ready = true;
     return 0;
 }

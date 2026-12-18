@@ -41,7 +41,7 @@ def stage(spec, source_tree):
     with dest.open("xb") as out:
         out.write(image)
     digest = hashlib.sha256(image).hexdigest()
-    command = ["app", "install", name, version, f"/ext4/{relative}",
+    command = ["app", "install", name, version, f"/home/{relative}",
                *(grants or ["none"]), f"sha256={digest}"]
     return " ".join(command), len(image)
 
@@ -87,7 +87,7 @@ def main():
         commands = make_disk(args.disk, args.app)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"mkdisk: {exc}\n")
-    print(f"Created {args.disk}. Guest install commands (/ext4/incoming/install.txt):")
+    print(f"Created {args.disk}. Guest install commands (/home/incoming/install.txt):")
     print("\n".join(commands))
 
 

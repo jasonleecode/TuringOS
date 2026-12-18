@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # seed_auth.sh — write /etc/shadow into the ext4 disk image for authd.
 #
-# authd reads /ext4/etc/shadow (format `user:salt_hex:hash_hex`, where
+# authd reads /etc/shadow (format `user:salt_hex:hash_hex`, where
 # hash = SHA-256(salt_bytes || password)).  This seeds one entry (root) so the
 # guest authenticates against the on-disk hashed credential instead of anything
 # compiled into the shell.  Uses debugfs (same approach as ext4_stream_test.sh).

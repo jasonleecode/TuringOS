@@ -189,7 +189,21 @@
       "native_shell",
       "io/io",
       "rtc",
-      "authd"
+      "authd",
+      "filesystem/ext4",
+      "syslogd"
+    ]
+  },
+  "bbb-sd-shell": {
+    "profile": "dev",
+    "board": "bbb",
+    "packages": [
+      "native_shell",
+      "io/io",
+      "rtc",
+      "authd",
+      "filesystem/ext4",
+      "syslogd"
     ]
   },
   "rpi4-native-shell": {

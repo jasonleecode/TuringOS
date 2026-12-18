@@ -5,7 +5,7 @@ TARGET        = authd
 SRC_CC        = main.cc
 
 # l4re-util: Registry_server framework.  mbedtls: salted SHA-256.  ext4_client:
-# the VFS backend so fopen("/ext4/etc/shadow") resolves the credential file via
+# the VFS backend so fopen("/etc/shadow") resolves the credential file via
 # the "ext4" namespace cap.
 REQUIRES_LIBS = l4re-util libstdc++ mbedtls ext4_client
 

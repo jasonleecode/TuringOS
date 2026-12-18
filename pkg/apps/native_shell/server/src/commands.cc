@@ -15,7 +15,6 @@
 #include <l4/re/util/cap_alloc>
 #include <l4/re/util/unique_cap>
 #include <l4/sys/factory>
-#include <l4/turingos/ext4_file_proto.h>
 #include <l4/rtc/rtc.h>
 #include <l4/util/util.h>
 #include <l4/turingos/temp_proto.h>           /* ds18b20-server protocol */
@@ -67,10 +66,11 @@ shell_cmd commands[] = {
     { "date",       "Print current date and time",          cmd_date       },
     { "uptime",     "Show system uptime",                   cmd_uptime     },
     { "list_tasks", "List background tasks",                cmd_list_tasks },
-    { "top",        "Process monitor (q to quit)",          cmd_top        },
+    { "top",        "Interactive system monitor (q to quit)", cmd_top      },
+    { "htop",       "Interactive system monitor (alias for top)", cmd_top  },
     { "dmesg",      "Show/manage kernel log  [-c] [-l N] [-n N] [--save]", cmd_dmesg },
     /* program execution */
-    { "run",        "Run a program  <rom/xxx|/ext4/...> [&]",   cmd_run  },
+    { "run",        "Run a program  <rom/xxx|/home/...> [&]",   cmd_run  },
     { "wait",       "Wait for background job  <handle>",         cmd_wait },
     { "kill",       "Kill background job  <handle>",             cmd_kill },
     /* hardware */
@@ -141,11 +141,46 @@ void cmd_pwd(int argc, char **argv)
         printf("pwd: %s\n", strerror(errno));
 }
 
+// L4Re chdir stores its argument verbatim. Resolve the shell's directory
+// components here, before crossing a mount (e.g. cd .. from /home).
+static bool directory_path(const char *path, char (&out)[1024])
+{
+    if (*path == '/') strcpy(out, "/");
+    else if (!getcwd(out, sizeof(out))) return false;
+    size_t len = strlen(out);
+    while (*path) {
+        path += strspn(path, "/");
+        size_t n = strcspn(path, "/");
+        if (!n) break;
+        if (n == 2 && !strncmp(path, "..", n)) {
+            while (len > 1 && out[--len] != '/') {}
+            out[len] = 0;
+        } else if (n != 1 || *path != '.') {
+            if (len > 1) out[len++] = '/';
+            if (len + n >= sizeof(out)) { errno = ENAMETOOLONG; return false; }
+            memcpy(out + len, path, n);
+            len += n;
+            out[len] = 0;
+        }
+        path += n;
+    }
+    return true;
+}
+
 void cmd_cd(int argc, char **argv)
 {
-    const char *path = (argc > 1) ? argv[1] : "/";
-    if (chdir(path) != 0)
+    const char *path = (argc > 1) ? argv[1] : getenv("HOME");
+    if (!path) path = "/";
+    char dir[1024];
+    struct stat st;
+    if (!directory_path(path, dir) || stat(dir, &st))
         printf("cd: %s: %s\n", path, strerror(errno));
+    else if (!S_ISDIR(st.st_mode))
+        printf("cd: %s: Not a directory\n", path);
+    else if (chdir(dir))
+        printf("cd: %s: %s\n", path, strerror(errno));
+    else
+        setenv("PWD", dir, 1);
 }
 
 static int ls_name_cmp(const void *a, const void *b)
@@ -157,7 +192,8 @@ static int ls_name_cmp(const void *a, const void *b)
 void cmd_ls(int argc, char **argv)
 {
     const char *path = (argc > 1) ? argv[1] : ".";
-    DIR *dir = opendir(path);
+    char absolute[1024];
+    DIR *dir = directory_path(path, absolute) ? opendir(absolute) : nullptr;
     if (!dir) {
         printf("ls: %s: %s\n", path, strerror(errno));
         return;
@@ -168,23 +204,19 @@ void cmd_ls(int argc, char **argv)
     int    n     = 0;
     size_t maxw  = 0;
 
+    // Keep legacy disk access out of the root listing.
+    bool root = !strcmp(absolute, "/");
     struct dirent *entry;
     while (names && n < MAX_ENTRIES && (entry = readdir(dir)) != nullptr) {
+        if (root && !strcmp(entry->d_name, "ext4")) continue;
         if (entry->d_name[0] == '.' &&
             (entry->d_name[1] == '\0' ||
              (entry->d_name[1] == '.' && entry->d_name[2] == '\0')))
             continue;
 
-        /* Use d_type set by ext4 dirinfo type tag; avoid stat() which would
-         * block indefinitely on non-VFS caps (sigma0, factory, etc.). */
-        bool   is_dir = (entry->d_type == DT_DIR);
-        size_t nlen   = strlen(entry->d_name);
-        size_t len    = nlen + (is_dir ? 1 : 0);   // displayed width incl. '/'
-        char  *s      = static_cast<char *>(malloc(len + 1));
+        size_t len = strlen(entry->d_name);
+        char *s = strdup(entry->d_name);
         if (!s) break;
-        memcpy(s, entry->d_name, nlen);
-        if (is_dir) s[nlen] = '/';
-        s[len] = '\0';
         names[n++] = s;
         if (len > maxw) maxw = len;
     }
@@ -217,80 +249,21 @@ void cmd_ls(int argc, char **argv)
     free(names);
 }
 
-// Convert a POSIX path (absolute or cwd-relative) to an absolute ext4 path.
-// Ext4 VFS prefix is "/ext4".  Returns false if not on ext4.
-static bool posix_to_ext4(const char *posix, char *out, size_t outsz)
-{
-    char abs[1024];
-    if (posix[0] == '/') {
-        strncpy(abs, posix, sizeof(abs) - 1);
-        abs[sizeof(abs) - 1] = '\0';
-    } else {
-        char cwd[768];
-        if (!getcwd(cwd, sizeof(cwd))) return false;
-        snprintf(abs, sizeof(abs), "%s/%s", cwd, posix);
-    }
-    if (strncmp(abs, "/ext4", 5) != 0) return false;
-    const char *rest = abs + 5;
-    if (*rest == '\0') { snprintf(out, outsz, "/"); return true; }
-    if (*rest != '/')  return false;
-    snprintf(out, outsz, "%s", rest);
-    return true;
-}
-
-static L4::Cap<Ext4_dir_ops> ext4_dir_cap()
-{
-    return L4Re::Env::env()->get_cap<Ext4_dir_ops>("ext4");
-}
-
+// Route mutations through the same VFS mounts as open() and chdir().
 void cmd_mkdir(int argc, char **argv)
 {
-    if (argc < 2) {
-        printf("Usage: mkdir <dir>\n");
-        return;
-    }
-    auto cap = ext4_dir_cap();
-    if (!cap.is_valid()) {
-        printf("mkdir: no ext4 filesystem\n");
-        return;
-    }
-    for (int i = 1; i < argc; i++) {
-        char ext4p[512];
-        if (!posix_to_ext4(argv[i], ext4p, sizeof(ext4p))) {
-            printf("mkdir: %s: not on ext4\n", argv[i]);
-            continue;
-        }
-        long r = cap->ext_mkdir(
-            L4::Ipc::Array<char const, unsigned long>(strlen(ext4p), ext4p));
-        if (r == -L4_EEXIST)
-            printf("mkdir: %s: File exists\n", argv[i]);
-        else if (r < 0)
-            printf("mkdir: %s: failed (%ld)\n", argv[i], r);
-    }
+    if (argc < 2) puts("Usage: mkdir <dir>");
+    for (int i = 1; i < argc; ++i)
+        if (mkdir(argv[i], 0755))
+            printf("mkdir: %s: %s\n", argv[i], strerror(errno));
 }
 
 void cmd_rm(int argc, char **argv)
 {
-    if (argc < 2) {
-        printf("Usage: rm <file>\n");
-        return;
-    }
-    auto cap = ext4_dir_cap();
-    if (!cap.is_valid()) {
-        printf("rm: no ext4 filesystem\n");
-        return;
-    }
-    for (int i = 1; i < argc; i++) {
-        char ext4p[512];
-        if (!posix_to_ext4(argv[i], ext4p, sizeof(ext4p))) {
-            printf("rm: %s: not on ext4\n", argv[i]);
-            continue;
-        }
-        long r = cap->ext_unlink(
-            L4::Ipc::Array<char const, unsigned long>(strlen(ext4p), ext4p));
-        if (r < 0)
-            printf("rm: %s: No such file or directory\n", argv[i]);
-    }
+    if (argc < 2) puts("Usage: rm <file>");
+    for (int i = 1; i < argc; ++i)
+        if (unlink(argv[i]) && (errno != EISDIR || rmdir(argv[i])))
+            printf("rm: %s: %s\n", argv[i], strerror(errno));
 }
 
 /* Exercise the in-RAM /tmp filesystem entirely through libc (open/write/
@@ -809,7 +782,7 @@ void cmd_run(int argc, char **argv)
         printf("Usage: run <program> [args...]\n");
         printf("  run rom/hello         - Run from ROM\n");
         printf("  run hello             - Run from ROM (short form)\n");
-        printf("  run /ext4/prog        - Run from ext4 filesystem\n");
+        printf("  run /home/prog        - Run from persistent storage\n");
         return;
     }
 
@@ -869,7 +842,9 @@ bool shell_try_exec(int argc, char **argv)
 
     /* Quietly check rom/<cmd> (and the programs namespace) — no spawnd noise on
      * a genuine typo. */
-    if (!File_resolver::open_from_env(argv[0]).is_valid())
+    const char *name = argv[0];
+    if (!strncmp(name, "/bin/", 5)) name += 5;
+    if (!File_resolver::open_from_env(name).is_valid())
         return false;
 
     auto spawnd = spawnd_cap();

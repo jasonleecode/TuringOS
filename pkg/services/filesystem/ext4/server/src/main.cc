@@ -3,22 +3,14 @@
  * Copyright (c) 2026 Jason Lee <jasonlee@turingos.org>
  * License: MIT
  *
- * Boot order:
- *   io (virt-blk.io) → virtio-block-driver ("svr" cap) → ext4fs ("blk" cap)
- *
- * This server:
- *   1. Connects to virtio-block-driver via the "blk" factory cap.
- *   2. Formats the disk with ext4 if no superblock is present.
- *   3. Mounts the filesystem at "/".
- *   4. Runs a quick write/read self-test (creates /hello.txt).
- *   5. Registers an L4Re::Namespace server on the "svr" capability so other
- *      tasks can open ext4 files via standard POSIX fopen()/fread().
- *   6. Enters the IPC dispatch loop (filesystem stays mounted).
+ * VirtIO on QEMU, dedicated MMC data partition on BBB. Only a newly
+ * allocated RAM buffer may be formatted here.
  */
 
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <initializer_list>
 
 #include <l4/re/env>
 #include <l4/re/error_helper>
@@ -32,24 +24,21 @@ extern "C" {
 #include <ext4_mkfs.h>
 }
 
+#ifdef BBB_STORAGE
+#include "bbb_blockdev.h"
+#else
 #include "virtio_blockdev.h"
+#endif
 #include "ext4_ns.h"
 
-static const char *const DEV_NAME    = "virtio-blk0";
 static const char *const MOUNT_POINT = "/";
 
 // ----- Helpers -----
 
-static bool has_valid_superblock(struct ext4_blockdev *bd)
-{
-    struct ext4_mkfs_info info;
-    return ext4_mkfs_read_info(bd, &info) == EOK;
-}
-
-static int format_disk(struct ext4_blockdev *bd)
+static int format_ram(struct ext4_blockdev *bd)
 {
     if (l4_boot_verbose())
-      printf("[ext4] No superblock found – formatting with ext4\n");
+      printf("[ext4] preparing volatile RAM filesystem\n");
 
     struct ext4_fs        fs{};
     struct ext4_mkfs_info info;
@@ -65,60 +54,60 @@ static int format_disk(struct ext4_blockdev *bd)
     return r;
 }
 
-static int run_io_test()
+static bool ensure_dir(const char *path)
 {
-    const char *path = "/hello.txt";
-    const char *msg  = "Hello from TuringOS ext4fs!\n";
+    if (ext4_inode_exist(path, EXT4_DE_DIR) == EOK) return true;
+    int rc = ext4_dir_mk(path);
+    if (rc != EOK) printf("[ext4] cannot create %s (%d)\n", path, rc);
+    return rc == EOK;
+}
 
-    // Write
-    ext4_file f;
-    int r = ext4_fopen(&f, path, "wb");
-    if (r != EOK) { printf("[ext4] fopen wb: %d\n", r); return r; }
+// Seed missing files only. Never truncate an existing local configuration.
+static bool seed_file(const char *path, const char *text)
+{
+    if (ext4_inode_exist(path, EXT4_DE_UNKNOWN) == EOK) return true;
+    ext4_file file;
+    if (ext4_fopen(&file, path, "ab") != EOK) return false;
+    size_t n = 0;
+    bool ok = !*text || (ext4_fwrite(&file, text, strlen(text), &n) == EOK && n == strlen(text));
+    return ext4_fclose(&file) == EOK && ok;
+}
 
-    size_t written = 0;
-    r = ext4_fwrite(&f, msg, strlen(msg), &written);
-    ext4_fclose(&f);
-    if (r != EOK || written != strlen(msg))
-    {
-        printf("[ext4] fwrite: r=%d written=%zu\n", r, written);
-        return r ? r : -1;
-    }
-
-    r = ext4_cache_flush(path);
-    if (r != EOK) return r;
-
-    // Read back and verify
-    r = ext4_fopen(&f, path, "rb");
-    if (r != EOK) { printf("[ext4] fopen rb: %d\n", r); return r; }
-
-    char buf[64] = {};
-    size_t rd = 0;
-    r = ext4_fread(&f, buf, sizeof(buf) - 1, &rd);
-    ext4_fclose(&f);
-    if (r != EOK) { printf("[ext4] fread: %d\n", r); return r; }
-
-    buf[rd] = '\0';
-    if (strcmp(buf, msg) != 0)
-    {
-        printf("[ext4] data mismatch!\n  wrote: '%s'\n  read:  '%s'\n", msg, buf);
-        return -1;
-    }
-
-    if (l4_boot_verbose())
-      printf("[ext4] I/O test PASSED  (\"%.*s\")\n", (int)(rd - 1), buf);
-    return 0;
+static void prepare_disk()
+{
+    for (auto dir : {"/etc", "/etc/network", "/root", "/mnt", "/opt", "/apps",
+                     "/var", "/var/cache", "/var/log", "/data"})
+        ensure_dir(dir);
+    bool ok = seed_file("/etc/hostname", "turingos\n");
+    ok &= seed_file("/etc/passwd", "root:x:0:0:root:/root:/bin/native_shell\n");
+    ok &= seed_file("/syslog.txt", "");
+    if (ext4_cache_flush("/") != EOK || !ok)
+        puts("[ext4] WARNING: incomplete system directory setup");
 }
 
 // ----- Server -----
 
 static L4Re::Util::Registry_server<L4Re::Util::Br_manager_hooks> server;
-// Ext4_namespace receives the registry pointer so it can register per-file
-// Ext4_file_svr objects dynamically in response to op_query calls.
-static Ext4_namespace ext4_ns(server.registry());
 
 // ----- main -----
 
 ext4_blockdev *ram_blockdev();
+
+static int mount_volume(ext4_blockdev *device, const char *name)
+{
+    int rc = ext4_device_register(device, name);
+    if (rc != EOK) return rc;
+    rc = ext4_mount(name, MOUNT_POINT, false);
+    if (rc != EOK) ext4_device_unregister(name);
+    return rc;
+}
+
+static int mount_ram(const char *name)
+{
+    auto ram = ram_blockdev();
+    if (!ram || format_ram(ram) != EOK) return EIO;
+    return mount_volume(ram, name);
+}
 
 int main(int argc, char const *const *argv)
 {
@@ -126,70 +115,47 @@ int main(int argc, char const *const *argv)
       printf("[ext4] ext4fs server starting\n");
 
     bool temporary = argc == 2 && !strcmp(argv[1], "--tmp");
-    ext4_blockdev *bd = nullptr;
+    const char *device = "ram-tmp";
+    int r;
     if (temporary) {
-        bd = ram_blockdev();
-        if (!bd || format_disk(bd) != EOK) return 1;
+        r = mount_ram(device);
     } else {
-    // Get the pre-allocated VirtIO device cap (created by Ned via block driver factory).
-    auto vio_cap = L4Re::Env::env()->get_cap<L4virtio::Device>("blk");
-    if (!vio_cap.is_valid())
-    {
-        printf("[ext4] ERROR: 'blk' capability not found\n");
-        return 1;
-    }
-
-    // Set up the lwext4 block device using the VirtIO device cap.
-    try
-    {
-        virtio_blockdev_init(vio_cap);
-    }
-    catch (L4::Runtime_error const &e)
-    {
-        printf("[ext4] block device init failed: %s\n", e.str());
-        return 1;
-    }
-
-    bd = virtio_blockdev_get();
-    }
-
-    // Register the block device with lwext4.
-    int r = ext4_device_register(bd, DEV_NAME);
-    if (r != EOK)
-    {
-        printf("[ext4] ext4_device_register: %d\n", r);
-        return 1;
-    }
-
-    // Check for valid ext4 superblock.  The disk should be pre-formatted on the
-    // host with mkfs.ext4 (run_qemu_virt.sh does this automatically).  The
-    // in-process fallback is kept for completeness but lwext4 ext4_mkfs can
-    // crash on a fully-zeroed image, so host pre-formatting is required.
-    if (!has_valid_superblock(bd))
-    {
-        printf("[ext4] WARNING: no valid superblock – attempting in-process mkfs\n");
-        printf("[ext4] TIP: delete build/virt_disk.img and rerun to auto-format\n");
-        r = format_disk(bd);
-        if (r != EOK)
-        {
-            printf("[ext4] FATAL: mkfs failed; disk must be pre-formatted with mkfs.ext4\n");
+#ifdef BBB_STORAGE
+        bool sd = argc == 2 && !strcmp(argv[1], "--bbb-sd");
+        if (!sd && (argc != 2 || strcmp(argv[1], "--bbb-emmc"))) return 1;
+        device = sd ? "MMC0 microSD" : "MMC1 eMMC";
+        auto card = bbb_blockdev(sd);
+        r = card ? mount_volume(card, device) : ENODEV;
+        if (r != EOK) {
+            printf("WARNING: %s unavailable (%d), using volatile RAM only, changes lost on reboot\n",
+                   device, r);
+            device = "ram-fallback";
+            r = mount_ram(device);
+        }
+#else
+        device = "virtio-blk0";
+        auto cap = L4Re::Env::env()->get_cap<L4virtio::Device>("blk");
+        if (!cap.is_valid()) return 1;
+        try {
+            virtio_blockdev_init(cap);
+        } catch (L4::Runtime_error const &e) {
+            printf("[ext4] block device init failed: %s\n", e.str());
             return 1;
         }
+        r = mount_volume(virtio_blockdev_get(), device);
+#endif
     }
-
-    // Mount.
-    r = ext4_mount(DEV_NAME, MOUNT_POINT, false);
-    if (r != EOK)
-    {
-        printf("[ext4] mount failed: %d\n", r);
+    if (r != EOK) {
+        printf("[ext4] cannot mount %s (%d)\n", device, r);
         return 1;
     }
 
-    // Run a quick write/read self-test (creates /hello.txt for clients to read).
-    r = temporary ? 0 : run_io_test();
-    if (r != 0)
-        printf("[ext4] WARNING: I/O self-test failed (%d) – continuing anyway\n", r);
+    if (temporary) {
+        if (!ensure_dir("/tmp") || !ensure_dir("/run")) return 1;
+    } else
+        prepare_disk();
 
+    static Ext4_namespace ext4_ns(server.registry(), temporary ? "/tmp" : "/");
     // Register the Namespace server on the "svr" capability so that
     // Ned can hand it out to client tasks as their "ext4" cap.
     auto svr_cap = server.registry()->register_obj(&ext4_ns, "svr");
@@ -205,14 +171,15 @@ int main(int argc, char const *const *argv)
 
     if (!temporary && L4Re::Env::env()->get_cap<void>("data").is_valid()) {
         static Ext4_namespace app_data(server.registry(), "/data");
-        if (ext4_inode_exist("/data", EXT4_DE_DIR) != EOK && ext4_dir_mk("/data") != EOK)
-            return 1;
         if (!server.registry()->register_obj(&app_data, "data").is_valid()) return 1;
     }
-    if (temporary)
-        puts("mounted RAM-backed volume at /tmp");
-    else
-        printf("mounted %s at /ext4\n", DEV_NAME);
+    if (temporary) {
+        static Ext4_namespace runtime(server.registry(), "/run");
+        if (L4Re::Env::env()->get_cap<void>("run").is_valid()
+            && !server.registry()->register_obj(&runtime, "run").is_valid()) return 1;
+        puts("mounted RAM-backed /tmp and /run");
+    } else
+        printf("mounted %s at /etc /home /mnt /opt /root /var\n", device);
     if (l4_boot_verbose())
       printf("[ext4] Entering server loop (filesystem stays mounted)\n");
     server.loop();

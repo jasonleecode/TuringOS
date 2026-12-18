@@ -31,6 +31,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <new>
+#include <initializer_list>
 
 namespace {
 
@@ -413,8 +414,14 @@ struct Tmpfs_init
     // Mount path is relative to the VFS root with no leading slash (matching
     // devfs's mount("dev", ...)); a leading slash makes Vfs::mount's
     // strip_first() see an empty first component and bail with -EEXIST.
-    if (root && L4Re::Vfs::vfs_ops)
+    if (root && L4Re::Vfs::vfs_ops) {
       L4Re::Vfs::vfs_ops->mount("tmp", root);
+      L4Re::Vfs::vfs_ops->mount("run", cxx::make_ref_obj<Tmpfs_dir>());
+      // BBB uses local scratch space alongside the ext4 namespace.
+      if (L4Re::Env::env()->get_cap<void>("ext4").is_valid()) return;
+      for (auto dir : {"root", "home", "etc", "mnt", "opt", "var"})
+        L4Re::Vfs::vfs_ops->mount(dir, cxx::make_ref_obj<Tmpfs_dir>());
+    }
   }
 } _tmpfs_init __attribute__((init_priority(INIT_PRIO_LATE + 1)));
 

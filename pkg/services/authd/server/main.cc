@@ -5,7 +5,7 @@
  *
  * Step ② of decomposing native_shell: pull login/credential handling out of the
  * shell into an isolated service.  authd owns the credential store — salted
- * SHA-256 hashes in /ext4/etc/shadow (format `user:salt_hex:hash_hex`, with
+ * SHA-256 hashes in /etc/shadow (format `user:salt_hex:hash_hex`, with
  * hash = SHA-256(salt_bytes || password)) — and answers a single question over
  * IPC (Auth_svr, auth_ipc.h): are these credentials valid?  The shell binary
  * therefore contains no password and never compares one itself.
@@ -31,7 +31,7 @@
 
 namespace {
 
-const char *shadow_path = "/ext4/etc/shadow";
+const char *shadow_path = "/etc/shadow";
 
 struct Cred
 {

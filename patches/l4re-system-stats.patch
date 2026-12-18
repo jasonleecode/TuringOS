@@ -1,0 +1,125 @@
+diff --git a/l4re/include/system_stats.h b/l4re/include/system_stats.h
+new file mode 100644
+index 000000000..8e94a53d0
+--- /dev/null
++++ b/l4re/include/system_stats.h
+@@ -0,0 +1,23 @@
++#pragma once
++
++#include <l4/sys/capability>
++#include <l4/sys/cxx/ipc_iface>
++
++namespace L4Re {
++// Read-only TuringOS counters on Moe allocator gates. No root capabilities
++// are transferred and the normal scheduler and memory limits still apply.
++struct System_stats : L4::Kobject_t<System_stats, L4::Kobject, 0x5906>
++{
++  struct Cpu_times
++  {
++    enum { Max_cpus = 16 };
++    l4_uint64_t online;
++    l4_uint64_t idle_us[Max_cpus];
++  };
++
++  // Initial and currently free bytes in Moe's page pool, before quota limits.
++  L4_INLINE_RPC(long, pool_info, (l4_size_t &initial, l4_size_t &available));
++  L4_INLINE_RPC(long, cpu_times, (Cpu_times &times));
++  typedef L4::Typeid::Rpcs<pool_info_t, cpu_times_t> Rpcs;
++};
++}
+diff --git a/moe/server/src/alloc.cc b/moe/server/src/alloc.cc
+index 6fd0e8b65..5c917e359 100644
+--- a/moe/server/src/alloc.cc
++++ b/moe/server/src/alloc.cc
+@@ -13,6 +13,7 @@
+ #include <l4/bid_config.h>
+ #include <l4/re/util/meta>
+ #include <l4/sys/factory>
++#include <l4/sys/scheduler>
+
+ #include <cstdlib>
+ #include <climits>
+@@ -291,6 +292,40 @@ Allocator::op_create(L4::Factory::Rights, L4::Ipc::Cap<void> &res,
+     }
+ }
+
++l4_ret_t
++Allocator::op_pool_info(L4Re::System_stats::Rights, l4_size_t &initial,
++                        l4_size_t &available)
++{
++  initial = Moe::Phys_limit::avail_ram;
++  available = Single_page_alloc_base::_avail();
++  return L4_EOK;
++}
++
++l4_ret_t
++Allocator::op_cpu_times(L4Re::System_stats::Rights,
++                        L4Re::System_stats::Cpu_times &times)
++{
++  times = {};
++  auto sched = L4Re::Env::env()->scheduler();
++  auto set = l4_sched_cpu_set(0, 0, 0);
++  long err = l4_error(sched->info(nullptr, &set));
++  if (err < 0)
++    return err;
++
++  for (unsigned i = 0; i < times.Max_cpus; ++i)
++    if (set.map & (1UL << i))
++      {
++        auto cpu = l4_sched_cpu_set(0, 0, 1UL << i);
++        l4_kernel_clock_t idle;
++        if (!l4_error(sched->idle_time(cpu, &idle)))
++          {
++            times.idle_us[i] = idle;
++            times.online |= 1U << i;
++          }
++      }
++  return L4_EOK;
++}
++
+ l4_ret_t
+ Allocator::op_info(L4Re::Mem_alloc::Rights, L4Re::Mem_alloc::Stats &stats)
+ {
+diff --git a/moe/server/src/alloc.h b/moe/server/src/alloc.h
+index 6baaad649..fcb355b6f 100644
+--- a/moe/server/src/alloc.h
++++ b/moe/server/src/alloc.h
+@@ -7,17 +7,25 @@
+ #pragma once
+
+ #include <l4/re/mem_alloc>
++#include <l4/re/system_stats.h>
+ #include <l4/sys/cxx/ipc_epiface>
+ #include "quota.h"
+ #include "server_obj.h"
+
+ #include <l4/cxx/list>
+
++struct Allocator_with_stats
++: L4::Kobject_2t<Allocator_with_stats, L4Re::Mem_alloc, L4Re::System_stats,
++                 L4::PROTO_EMPTY>
++{
++  typedef L4::Typeid::Rpcs<> Rpcs;
++};
++
+ #ifndef NDEBUG
+ #include <l4/re/debug>
+-typedef L4Re::Debug_obj_t<L4Re::Mem_alloc> Allocator_iface;
++typedef L4Re::Debug_obj_t<Allocator_with_stats> Allocator_iface;
+ #else
+-typedef L4Re::Mem_alloc Allocator_iface;
++typedef Allocator_with_stats Allocator_iface;
+ #endif
+
+ namespace Moe {
+@@ -59,6 +67,10 @@ public:
+                      L4::Ipc::Varg_list<> &&args);
+
+   l4_ret_t op_info(L4Re::Mem_alloc::Rights right, L4Re::Mem_alloc::Stats &stats);
++  l4_ret_t op_pool_info(L4Re::System_stats::Rights, l4_size_t &initial,
++                        l4_size_t &available);
++  l4_ret_t op_cpu_times(L4Re::System_stats::Rights,
++                        L4Re::System_stats::Cpu_times &times);
+
+ #ifndef NDEBUG
+   l4_ret_t op_debug(L4Re::Debug_obj::Rights, unsigned long function);

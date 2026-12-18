@@ -18,13 +18,13 @@ pkg/devkit/tools/mkdisk.py build/devkit/demo.img \
 
 `mkdisk.py` 创建新盘，保留已有同名文件。每个 `--app` 接受应用名、版本、文件和可选权限。名称和版本各为 1 到 31 个 ASCII 字母、数字、下划线或连字符。开发盘接受 ARM32 小端 ELF 和 WASM v1，单文件上限 4 MiB。制盘时生成每个文件的 SHA-256，安装时由客体校验摘要和程序。后续启动复用同一个盘即可保留应用和数据。
 
-在串口用 `root` / `12345678` 登录。执行 `cat /ext4/incoming/install.txt`，把其中两条完整的 `app install` 命令逐行输入 shell。宿主机制盘时也会打印相同的命令。安装完成后运行：
+在串口用 `root` / `12345678` 登录。执行 `cat /home/incoming/install.txt`，把其中两条完整的 `app install` 命令逐行输入 shell。宿主机制盘时也会打印相同的命令。安装完成后运行：
 
 ```sh
 app status greeting
 app run greeting | cat
 app run greeting /data/message
-cat /ext4/data/message
+cat /var/lib/message
 run app run portable sdk-arg
 ```
 

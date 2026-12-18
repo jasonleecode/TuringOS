@@ -29,8 +29,11 @@ def prepare_submodules(root, names=("l4re", "l4mk")):
                 subprocess.run(["git", "-C", root/name, "apply", extension], check=True)
         if name == "kernel":
             apply_patch(root, name, "kernel-am33xx")
+            apply_patch(root, name, "kernel-vcon-input")
         if name in ("kernel", "l4re"):
             apply_patch(root, name, name + "-boot-log")
+        if name == "l4re":
+            apply_patch(root, name, "l4re-system-stats")
         if name == "l4mk":
             apply_patch(root, name, "l4mk-layout")
 
